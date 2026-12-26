@@ -1,8 +1,8 @@
-/// Windows-native OS integration:
-/// - Per-user HKCU System Proxy management + crash recovery (zero UAC)
-/// - One-time UAC Windows Service installer for TUN mode (`YamabikoService`)
-/// - Silent child spawn of user-mode `yamabiko-daemon.exe` (`CREATE_NO_WINDOW`)
-/// - Native Win32 System Tray (`tray-icon`) running cleanly on its own Win32 message loop
+//! Windows-native OS integration:
+//! - Per-user HKCU System Proxy management + crash recovery (zero UAC)
+//! - One-time UAC Windows Service installer for TUN mode (`YamabikoService`)
+//! - Silent child spawn of user-mode `yamabiko-daemon.exe` (`CREATE_NO_WINDOW`)
+//! - Native Win32 System Tray (`tray-icon`) running cleanly on its own Win32 message loop
 
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -292,8 +292,8 @@ mod imp {
                     rgba[idx + 3] = 255;
                     // White stylized "Y" chevron in center
                     let ax = dx.abs();
-                    let in_arm = dy >= -5.5 && dy <= 0.5 && (ax - (1.0 - dy) * 0.95).abs() <= 1.7;
-                    let in_stem = dy >= 0.0 && dy <= 7.0 && ax <= 1.7;
+                    let in_arm = (-5.5..=0.5).contains(&dy) && (ax - (1.0 - dy) * 0.95).abs() <= 1.7;
+                    let in_stem = (0.0..=7.0).contains(&dy) && ax <= 1.7;
                     if in_arm || in_stem {
                         rgba[idx] = 255;
                         rgba[idx + 1] = 255;

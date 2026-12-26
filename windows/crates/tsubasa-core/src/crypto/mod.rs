@@ -42,7 +42,7 @@ pub const CAP_310: u64 = (1 << 7) | (1 << 8);
 pub const CAP_BACK: u64 = 1 << 12;
 pub const CAP_312: u64 = 1 << 15;
 pub const CAPABILITIES: u64 =
-    CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_CARRY | CAP_HOPS | CAP_310 | CAP_BACK | CAP_312;
+    CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_310 | CAP_BACK | CAP_312;
 
 const SHORT_NUMBERS: u64 = 1 << 24;
 

@@ -308,15 +308,17 @@ type stripe struct {
 	// of three in four -- were still going seconds later at four to each
 	// symbol missing, on a path that by then lost one packet in twenty.)
 	aim    float64
-	ahead  bool
+	mBytes int  // sum of members' packet sizes, including reports but not Overhead
 	poke   int  // repairs to go whatever the chances: to prompt the peer, or as probes
 	queued bool // in the connection's queue of stripes to supply
 	tail   bool // supplied when the sender stopped: its repairs are not held to the window
+	ahead  bool
+	uncut  bool // its packets are coded whole, not in halves: a repair has room for the longest
 
 	brief   bool      // holds datagrams (brief.go), and the rest is for those
 	began   time.Time // when its first packet, its sop, went
 	longest int       // its longest packet
-	uncut   bool      // its packets are coded whole, not in halves: a repair has room for the longest
+	rBytes  int       // sum of the sizes charged to repairs, without Overhead
 	rideBy  time.Time // until then its repairs go in a download's packets, if there is one
 	crowded bool      // the path has no room to make certain of it
 	sooner  bool      // holds data of a stream let go before one that had sent more lately (Conn.fill)
@@ -447,6 +449,7 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, own int, must, brie
 	s.brief, s.beside = s.brief || brief, s.beside || c.beside
 	p.st, p.b, p.own, p.must = s, b, own, must
 	s.members = append(s.members, p)
+	s.mBytes += p.size
 	s.k = len(s.members)
 	s.span = p.pn - s.first
 	s.size += len(b) - own
@@ -567,7 +570,7 @@ func (c *Conn) halve(s *stripe) {
 		}
 	}
 	s.uncut, s.block, s.ready, s.repGot = false, nil, nil, 0
-	s.reps, s.repFly = nil, 0
+	s.reps, s.repFly, s.rBytes = nil, 0, 0
 }
 
 // stripeClose closes a stripe and, with conf above zero, supplies it ahead
@@ -1308,17 +1311,16 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	for i, r := range set.repairs {
 		reps[i] = fec.Repair{Seed: r.seed, Coded: r.coded}
 	}
-	got := fec.Rebuild(halves, reps, set.e)
-	if got == nil {
-		return // the repairs so far were not all independent: the next may complete them
-	}
-	var rebuilt [][]byte
-	for i, b := range have {
-		if b == nil && set.uncut {
-			rebuilt = append(rebuilt, append([]byte(nil), got[i]...))
-		} else if b == nil {
-			rebuilt = append(rebuilt, append(append([]byte(nil), got[2*i]...), got[2*i+1]...))
+	rebuilt := make([][]byte, 0, missing)
+	ok := fec.Rebuild(halves, reps, set.e, func(i int, piece []byte) { // a packet's come one behind the other
+		if i%cut == 0 {
+			rebuilt = append(rebuilt, make([]byte, 0, cut*len(piece)))
 		}
+		b := &rebuilt[len(rebuilt)-1]
+		*b = append(*b, piece...)
+	})
+	if !ok {
+		return // the repairs so far were not all independent: the next may complete them
 	}
 	c.repairsOver += uint64(len(set.repairs) - cut*missing)
 	c.setWhole(set)

@@ -30,6 +30,7 @@ import com.theslugger.tsubasa.stream.StreamFrameType
 import com.theslugger.tsubasa.stream.StreamWireCodec
 import com.theslugger.tsubasa.transport.NodeProbeStatus
 import com.theslugger.tsubasa.transport.NodeProber
+import com.theslugger.tsubasa.transport.ServerEndpoint
 import com.theslugger.tsubasa.transport.TsubasaEngine
 import com.theslugger.tsubasa.transport.TunnelConfig
 import com.theslugger.tsubasa.wire.FrameCodec
@@ -367,6 +368,17 @@ class TsubasaV330Test {
         assertFalse(filter.allowOutbound(v6Mcast))
         assertFalse(filter.allowOutbound(v6LinkLocal))
         assertTrue(filter.allowOutbound(v6Global))
+    }
+
+    @Test
+    fun serverEndpointParsesBareIPv6AndRejectsMalformedPorts() {
+        assertNull(ServerEndpoint.parse("2001:db8::2"), "Bare IPv6 without brackets must not misparse ::2 as port 2")
+        assertEquals(ServerEndpoint("2001:db8::2", 15301), ServerEndpoint.parse("[2001:db8::2]:15301"))
+        assertEquals(ServerEndpoint("2001:db8::2", 15300), ServerEndpoint.parseWithDefaultPort("2001:db8::2", 15300))
+        assertEquals(ServerEndpoint("2001:db8::2", 15300), ServerEndpoint.parseWithDefaultPort("[2001:db8::2]", 15300))
+        assertEquals(ServerEndpoint("198.51.100.2", 15300), ServerEndpoint.parseWithDefaultPort("198.51.100.2", 15300))
+        assertNull(ServerEndpoint.parseWithDefaultPort("[2001:db8::2]:0", 15300))
+        assertNull(ServerEndpoint.parseWithDefaultPort("198.51.100.2:99999", 15300))
     }
 
     // 6. CapBack Hybrid PathJoin(Back=1) + fieldHere + Returning ClientHello Ticket/EarlyData

@@ -1659,8 +1659,8 @@ class TsubasaCoreTest {
     // MARK: - v3.1.0 Upstream v310.29 Alignment & Regression Tests
 
     @Test
-    fun engineVersionIs330Kotlin() {
-        assertEquals("3.3.0-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
+    fun engineVersionIs331Kotlin() {
+        assertEquals("3.3.1-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
     }
 
     @Test

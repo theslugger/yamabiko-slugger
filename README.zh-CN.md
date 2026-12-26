@@ -1,4 +1,4 @@
-# Yamabiko (`v3.3.0`)
+# Yamabiko (`v3.3.1`)
 
 > **语言 / Languages**: [English](README.md) | 简体中文
 
@@ -224,7 +224,7 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local \
 # 运行 Swift 线协议校验与 Swift <-> Go 实测互通套件
 (cd packages/TsubasaCore && swift run -c release TsubasaVerify)
 
-# 构建 Yamabiko.app、YamabikoDaemon 与 macos/dist/Yamabiko-macOS-v3.3.0-<arch>.dmg
+# 构建 Yamabiko.app、YamabikoDaemon 与 macos/dist/Yamabiko-macOS-v3.3.1-<arch>.dmg
 ./macos/build.sh
 
 # 可选：同时安装至 /Applications/Yamabiko.app

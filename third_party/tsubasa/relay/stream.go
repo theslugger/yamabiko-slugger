@@ -74,6 +74,7 @@ func startStreamPulse(beat time.Duration, client bool, done <-chan struct{}, l *
 			case ws := <-out:
 				for _, w := range ws {
 					if sc.WriteMsg(w) != nil {
+						_ = sc.Close()
 						return
 					}
 				}
@@ -183,6 +184,7 @@ func (p *streamPulse) heard(evs []link.Event) {
 		case link.EventKeepalive:
 			if !p.client {
 				p.asked.Store(true)
+				p.tell()
 			}
 		case link.EventAnswer:
 			p.tell()
@@ -431,6 +433,9 @@ func (s *StreamServer) letGo(l *link.Link) {
 }
 
 func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKey) {
+	if err := sc.SetWriteTimeout(s.cfg.idle()); err != nil {
+		return
+	}
 	replies := make(chan []byte, 256)
 	done, writerDone := make(chan struct{}), make(chan struct{})
 	pulse := startStreamPulse(s.beat, false, done, l, sc, func() {
@@ -453,10 +458,6 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 				wires, err := l.Encode(reply)
 				if err != nil {
 					continue
-				}
-				if err := sc.SetWriteDeadline(time.Now().Add(s.cfg.idle())); err != nil {
-					_ = sc.Close()
-					return
 				}
 				for _, w := range wires {
 					if err := sc.WriteMsg(w); err != nil {

@@ -2152,12 +2152,12 @@ public final class StreamConn: @unchecked Sendable {
         )
         StreamTallyCodec.appendTally(&out, t)
 
-        if reads312() {
+        if reads310() {
             let again = arr.lostAgain()
-            if again > 0 {
-                let thousandths = UInt64(min(max((again * Double(StreamTallyConstants.againUnit)).rounded(), 1.0), Double(StreamTallyConstants.againUnit)))
-                StreamWireCodec.appendAgain(&out, thousandths: thousandths)
-            }
+            let thousandths = UInt64(min(max((again * Double(StreamTallyConstants.againUnit) + 0.5), 0.0), Double(StreamTallyConstants.againUnit)))
+            StreamWireCodec.appendAgain(&out, thousandths: thousandths)
+        }
+        if reads312() {
             let ways = arr.waysEntries()
             if !ways.isEmpty {
                 StreamWireCodec.appendWays(&out, entries: ways)

@@ -50,9 +50,11 @@ pub use stream::{
     StreamStats, TsubasaStream,
 };
 pub use transport::{
-    decode_hex, encode_hex, parse_duration_seconds, parse_port_range, LogsSnapshot, RingLogger,
-    ServerEndpoint, TelemetrySnapshot, TsubasaEngine, TsubasaEngineError, TunnelConfig,
-    TunnelStatsSnapshot,
+    decode_hex, encode_hex, parse_duration_seconds, parse_port_range, FakeTcpDialError,
+    FakeTcpDialParams, FakeTcpDialer, FakeTcpTransport, FakeTcpWireBackend, LogsSnapshot,
+    RawFakeTcpOpenError, RawFakeTcpOpener, RawFakeTcpSocket, RingLogger, ServerEndpoint,
+    TelemetrySnapshot, TsubasaEngine, TsubasaEngineError, TunnelConfig, TunnelStatsSnapshot,
+    FAKE_TCP_LOOK_KEEPALIVE, FAKE_TCP_WIRE_OVERHEAD, IPV6_EXTRA_OVERHEAD,
 };
 pub use wire::{
     AckPayload, DropWindow, FrameCodec, FrameError, FrameType, HopStatus, KemKind, NackEntry,

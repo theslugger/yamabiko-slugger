@@ -39,7 +39,9 @@ final class UTUNDevice: @unchecked Sendable {
         var ruleRoutesEnabled: Bool = false
         var installedRuleCIDRs: [IPv4CIDR] = []
         var physGateway: String?
-        var bypassServerIP: String?
+        var physGatewayV6: String?
+        var bypassServerIPs: [String] = []
+        var bypassServerIPv6s: [String] = []
         var modifiedNetworkService: String?
         var previousDNS: [String]?
     }
@@ -232,10 +234,19 @@ final class UTUNDevice: @unchecked Sendable {
 
     /// Live-switches between Proxy Mode (scoped route only) and Global TUN Mode (system-wide split default routes),
     /// and supports live-toggling Rule Mode (`ruleMode`) bypass routes + Smart-DNS without tearing down `utun`.
-    func setGlobalTUN(enabled: Bool, serverHost: String, dnsServers: [String], ruleMode: Bool = true) throws {
+    func setGlobalTUN(
+        enabled: Bool,
+        serverHost: String,
+        alsoHosts: [String] = [],
+        dnsServers: [String],
+        ruleMode: Bool = true
+    ) throws {
         if enabled {
             guard ControlInputValidator.isValidHost(serverHost) else {
                 throw NSError(domain: "UTUN", code: 11, userInfo: [NSLocalizedDescriptionKey: "无效的服务器主机名"])
+            }
+            guard alsoHosts.allSatisfy({ ControlInputValidator.isValidHost($0) }) else {
+                throw NSError(domain: "UTUN", code: 13, userInfo: [NSLocalizedDescriptionKey: "无效的备用服务器主机名"])
             }
             guard dnsServers.allSatisfy({ ControlInputValidator.isValidIPv4($0) }) else {
                 throw NSError(domain: "UTUN", code: 12, userInfo: [NSLocalizedDescriptionKey: "无效的 DNS 服务器地址"])
@@ -274,14 +285,37 @@ final class UTUNDevice: @unchecked Sendable {
         }
 
         if enabled {
-            let serverIP = Self.resolveIPv4Literal(serverHost)
+            let allHosts = [serverHost] + alsoHosts
+            var serverIPs: [String] = []
+            var seenV4 = Set<String>()
+            var serverIPv6s: [String] = []
+            var seenV6 = Set<String>()
+            for h in allHosts {
+                let (v4s, v6s) = Self.resolveEndpointLiterals(h)
+                for ip4 in v4s where seenV4.insert(ip4).inserted {
+                    serverIPs.append(ip4)
+                }
+                for ip6 in v6s where seenV6.insert(ip6).inserted {
+                    serverIPv6s.append(ip6)
+                }
+            }
             guard let gw = Self.detectDefaultGateway() else {
                 throw NSError(domain: "UTUN", code: 10, userInfo: [NSLocalizedDescriptionKey: "无法检测当前物理默认网关，无法开启全局 TUN"])
             }
             let primarySvc = Self.primaryNetworkService()
-            if let serverIP {
+            for serverIP in serverIPs {
                 _ = Self.runCmd("/sbin/route", ["-n", "delete", "-host", serverIP])
                 _ = Self.runCmd("/sbin/route", ["-n", "add", "-host", serverIP, gw])
+            }
+            var pinnedV6: [String] = []
+            let gw6 = !serverIPv6s.isEmpty ? Self.detectPhysicalIPv6Gateway() : nil
+            if !serverIPv6s.isEmpty, let gw6 {
+                for serverIP6 in serverIPv6s {
+                    _ = Self.runCmd("/sbin/route", ["-n", "delete", "-inet6", "-host", serverIP6])
+                    if Self.runCmd("/sbin/route", ["-n", "add", "-inet6", "-host", serverIP6, gw6]).code == 0 {
+                        pinnedV6.append(serverIP6)
+                    }
+                }
             }
             for lan in Self.globalBypassSubnets {
                 _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", lan, gw])
@@ -308,12 +342,16 @@ final class UTUNDevice: @unchecked Sendable {
             let (svc, prevDNS) = Self.applyTunnelDNS(service: primarySvc, servers: targetDNS)
 
             let finalRuleCIDRs = ruleCIDRs
+            let finalServerIPs = serverIPs
+            let finalPinnedV6 = pinnedV6
             stateLock.withLock { st in
                 st.globalEnabled = true
                 st.ruleRoutesEnabled = ruleMode
                 st.installedRuleCIDRs = finalRuleCIDRs
                 st.physGateway = gw
-                st.bypassServerIP = serverIP
+                st.physGatewayV6 = gw6
+                st.bypassServerIPs = finalServerIPs
+                st.bypassServerIPv6s = finalPinnedV6
                 st.modifiedNetworkService = svc
                 st.previousDNS = prevDNS
             }
@@ -323,12 +361,16 @@ final class UTUNDevice: @unchecked Sendable {
     }
 
     /// Refreshes physical gateway bypass routes when macOS switches Wi-Fi <-> Hotspot / Ethernet while in TUN mode.
-    func refreshPhysicalGatewayIfNeeded(serverHost: String, dnsServers: [String]) {
-        let cur = stateLock.withLock { ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway) }
+    func refreshPhysicalGatewayIfNeeded(serverHost: String, alsoHosts: [String] = [], dnsServers: [String]) {
+        let cur = stateLock.withLock {
+            ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway, $0.physGatewayV6, $0.bypassServerIPv6s)
+        }
         guard cur.0 else { return }
-        guard let newGW = Self.detectDefaultGateway(), !newGW.isEmpty, newGW != cur.2 else { return }
+        guard let newGW = Self.detectDefaultGateway(), !newGW.isEmpty else { return }
+        let newGW6 = cur.4.isEmpty ? cur.3 : Self.detectPhysicalIPv6Gateway()
+        guard newGW != cur.2 || (!cur.4.isEmpty && newGW6 != cur.3) else { return }
         teardownGlobalRoutes()
-        try? setGlobalTUN(enabled: true, serverHost: serverHost, dnsServers: dnsServers, ruleMode: cur.1)
+        try? setGlobalTUN(enabled: true, serverHost: serverHost, alsoHosts: alsoHosts, dnsServers: dnsServers, ruleMode: cur.1)
     }
 
     func close() {
@@ -346,10 +388,11 @@ final class UTUNDevice: @unchecked Sendable {
     }
 
     private func teardownGlobalRoutes() {
-        let info = stateLock.withLock { st -> (Bool, String?, String?, String?, [String]?, [IPv4CIDR]) in
+        let info = stateLock.withLock { st -> (Bool, String?, [String], [String], String?, [String]?, [IPv4CIDR]) in
             let was = st.globalEnabled
             let gw = st.physGateway
-            let sip = st.bypassServerIP
+            let sips = st.bypassServerIPs
+            let sip6s = st.bypassServerIPv6s
             let svc = st.modifiedNetworkService
             let prev = st.previousDNS
             let ruleCIDRs = st.installedRuleCIDRs
@@ -357,10 +400,12 @@ final class UTUNDevice: @unchecked Sendable {
             st.ruleRoutesEnabled = false
             st.installedRuleCIDRs = []
             st.physGateway = nil
-            st.bypassServerIP = nil
+            st.physGatewayV6 = nil
+            st.bypassServerIPs = []
+            st.bypassServerIPv6s = []
             st.modifiedNetworkService = nil
             st.previousDNS = nil
-            return (was, gw, sip, svc, prev, ruleCIDRs)
+            return (was, gw, sips, sip6s, svc, prev, ruleCIDRs)
         }
         guard info.0 else { return }
         _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", "0.0.0.0/1", "-interface", name])
@@ -368,18 +413,21 @@ final class UTUNDevice: @unchecked Sendable {
         _ = Self.runCmd("/sbin/route", ["-n", "delete", "-inet6", "::/1", "-interface", name])
         _ = Self.runCmd("/sbin/route", ["-n", "delete", "-inet6", "8000::/1", "-interface", name])
         if let gw = info.1 {
-            if !info.5.isEmpty {
-                Self.applyBulkRoutesViaPFRoute(cidrs: info.5, gatewayIP: gw, add: false)
+            if !info.6.isEmpty {
+                Self.applyBulkRoutesViaPFRoute(cidrs: info.6, gatewayIP: gw, add: false)
             }
             for lan in Self.globalBypassSubnets {
                 _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", lan, gw])
             }
         }
-        if let sip = info.2 {
+        for sip in info.2 {
             _ = Self.runCmd("/sbin/route", ["-n", "delete", "-host", sip])
         }
-        if let svc = info.3 {
-            Self.restoreDNS(service: svc, previous: info.4)
+        for sip6 in info.3 {
+            _ = Self.runCmd("/sbin/route", ["-n", "delete", "-inet6", "-host", sip6])
+        }
+        if let svc = info.4 {
+            Self.restoreDNS(service: svc, previous: info.5)
         }
     }
 
@@ -531,23 +579,97 @@ final class UTUNDevice: @unchecked Sendable {
         detectPhysicalDefaultRoute()?.gateway
     }
 
-    private static func resolveIPv4Literal(_ host: String) -> String? {
-        var addr = in_addr()
-        if host.withCString({ inet_pton(AF_INET, $0, &addr) == 1 }) {
-            return host
+    private static func isIPv6Literal(_ s: String) -> Bool {
+        var addr = in6_addr()
+        let base = s.split(separator: "%", maxSplits: 1).first.map(String.init) ?? s
+        return base.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
+    }
+
+    /// Detects the underlying physical IPv6 default gateway (including scoped link-local `fe80::...%en0`)
+    /// so IPv6 primary/`also=` endpoints stay pinned outside `utun` when `::/1` + `8000::/1` are sunk into `utun`.
+    private static func detectPhysicalIPv6Gateway() -> String? {
+        if let store = SCDynamicStoreCreate(nil, "com.yamabiko.daemon" as CFString, nil, nil) {
+            var orderedUUIDs: [String] = []
+            var seen = Set<String>()
+            if let globalSetup = SCDynamicStoreCopyValue(store, "Setup:/Network/Global/IPv4" as CFString) as? [String: Any],
+               let order = globalSetup["ServiceOrder"] as? [String] {
+                for u in order where seen.insert(u).inserted { orderedUUIDs.append(u) }
+            }
+            if let stateKeys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/IPv6" as CFString) as? [String] {
+                let prefix = "State:/Network/Service/"
+                let suffix = "/IPv6"
+                for key in stateKeys where key.hasPrefix(prefix) && key.hasSuffix(suffix) {
+                    let u = String(key.dropFirst(prefix.count).dropLast(suffix.count))
+                    if !u.isEmpty, seen.insert(u).inserted { orderedUUIDs.append(u) }
+                }
+            }
+            for uuid in orderedUUIDs {
+                guard let ipv6 = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(uuid)/IPv6" as CFString) as? [String: Any],
+                      let iface = ipv6["InterfaceName"] as? String,
+                      let router = ipv6["Router"] as? String,
+                      isPhysicalInterface(iface),
+                      isIPv6Literal(router) else {
+                    continue
+                }
+                if router.lowercased().hasPrefix("fe80:") && !router.contains("%") {
+                    return "\(router)%\(iface)"
+                }
+                return router
+            }
+        }
+        let netstat = runCmd("/usr/sbin/netstat", ["-rn", "-f", "inet6"])
+        if netstat.code == 0 {
+            for line in netstat.out.components(separatedBy: .newlines) {
+                let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                if parts.count >= 4, parts[0] == "default" {
+                    let gw = String(parts[1])
+                    let iface = String(parts[3])
+                    if isPhysicalInterface(iface), isIPv6Literal(gw) {
+                        return (gw.lowercased().hasPrefix("fe80:") && !gw.contains("%")) ? "\(gw)%\(iface)" : gw
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func resolveEndpointLiterals(_ host: String) -> ([String], [String]) {
+        if isIPv4Literal(host) {
+            return ([host], [])
+        }
+        if isIPv6Literal(host) {
+            return ([], [host])
         }
         var hints = addrinfo()
-        hints.ai_family = AF_INET
+        hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_DGRAM
         var res: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return nil }
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return ([], []) }
         defer { freeaddrinfo(res) }
-        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        return first.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
-            var ip = sin.pointee.sin_addr
-            guard inet_ntop(AF_INET, &ip, &buf, socklen_t(buf.count)) != nil else { return nil }
-            return String(cString: buf)
+        var v4s: [String] = []
+        var v6s: [String] = []
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let node = cur {
+            if node.pointee.ai_family == AF_INET, let sa = node.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                    var ip = sin.pointee.sin_addr
+                    if inet_ntop(AF_INET, &ip, &buf, socklen_t(buf.count)) != nil {
+                        v4s.append(String(cString: buf))
+                    }
+                }
+            } else if node.pointee.ai_family == AF_INET6, let sa = node.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
+                    var ip = sin6.pointee.sin6_addr
+                    if inet_ntop(AF_INET6, &ip, &buf, socklen_t(buf.count)) != nil {
+                        v6s.append(String(cString: buf))
+                    }
+                }
+            }
+            cur = node.pointee.ai_next
         }
+        return (v4s, v6s)
     }
 
     private static func applyTunnelDNS(service svc: String?, servers: [String]) -> (String?, [String]?) {

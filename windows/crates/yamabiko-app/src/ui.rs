@@ -208,7 +208,9 @@ impl YamabikoRoot {
         self.edit_sni
             .update(cx, |f, cx| f.set_text(sni_val, cx));
         self.edit_look = node.look.trim().to_ascii_lowercase();
-        self.edit_obfs = if node.obfs_prefix.is_empty() {
+        self.edit_obfs = if !node.obfs_enabled && self.edit_look.is_empty() {
+            "off".into()
+        } else if node.obfs_prefix.is_empty() {
             "quic".into()
         } else {
             node.obfs_prefix.to_ascii_lowercase()
@@ -246,6 +248,11 @@ impl YamabikoRoot {
         if !node.look.is_empty() {
             node.look_name = sni_text.clone();
             node.tcp_sni = sni_text;
+            node.obfs_enabled = false;
+        } else if self.edit_obfs == "off" {
+            node.look_name.clear();
+            node.tcp_sni = sni_text;
+            node.obfs_prefix.clear();
             node.obfs_enabled = false;
         } else {
             node.look_name.clear();
@@ -1599,7 +1606,8 @@ impl YamabikoRoot {
                                             .child(obfs_pill("obfs-quic", "quic", "QUIC"))
                                             .child(obfs_pill("obfs-dtls", "dtls", "DTLS"))
                                             .child(obfs_pill("obfs-tls", "tls", "TLS"))
-                                            .child(obfs_pill("obfs-none", "none", "随机流")),
+                                            .child(obfs_pill("obfs-none", "none", "随机流"))
+                                            .child(obfs_pill("obfs-off", "off", "无混淆")),
                                     )
                                     .child(
                                         div()

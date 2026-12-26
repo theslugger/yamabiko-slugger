@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-use crate::crypto::{TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_PQ};
+use crate::crypto::{TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312, CAP_PQ};
 use crate::link::{jittered_duration, LinkEvent, TsubasaLink};
 use crate::mimic::{MimicError, MimicTlsStream};
 use crate::transport::{ServerEndpoint, TsubasaEngineError};
@@ -189,7 +189,7 @@ impl TCPTLSStream {
         let hs_start = Instant::now();
         let (mimic_io, session) = tokio::time::timeout(
             Self::HS_TIMEOUT,
-            MimicTlsStream::client_handshake(tcp, psk, look_name, 0),
+            MimicTlsStream::client_handshake(tcp, psk, look_name, CAP_PQ | CAP_310 | CAP_312),
         )
         .await
         .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
@@ -280,7 +280,7 @@ impl TCPTLSStream {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let caps = if enable_pq { CAP_PQ } else { 0 };
+        let caps = (if enable_pq { CAP_PQ } else { 0 }) | CAP_310 | CAP_312;
         let initiator = TsubasaInitiator::new(psk, caps)
             .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
         let hello = initiator

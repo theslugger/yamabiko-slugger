@@ -64,7 +64,7 @@ pub fn resolve_netsh_path_from(system_root: Option<&str>) -> PathBuf {
                 && !s.contains('\n')
         })
         .unwrap_or(r"C:\Windows")
-        .trim_end_matches(|c| c == '\\' || c == '/');
+        .trim_end_matches(['\\', '/']);
     let mut p = PathBuf::from(root);
     p.push("System32");
     p.push("netsh.exe");
@@ -242,6 +242,46 @@ pub fn split_v4_and_refuse_v6(
     }
 }
 
+/// Resolves a server or `also=` host (IPv4 literal, IPv6 literal with or without brackets,
+/// or hostname) into deduplicated IPv4 and IPv6 addresses for TUN bypass route pinning.
+#[allow(dead_code)]
+pub fn resolve_server_ips_all(host: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip4) = bare.parse::<Ipv4Addr>() {
+        return (vec![ip4], Vec::new());
+    }
+    if let Ok(ip6) = bare.parse::<Ipv6Addr>() {
+        return (Vec::new(), vec![ip6]);
+    }
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = (bare, 443).to_socket_addrs() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut v4s = Vec::new();
+    let mut v6s = Vec::new();
+    for sa in addrs {
+        match sa {
+            SocketAddr::V4(v4) => {
+                let ip = *v4.ip();
+                if !v4s.contains(&ip) {
+                    v4s.push(ip);
+                }
+            }
+            SocketAddr::V6(v6) => {
+                let ip = *v6.ip();
+                if !v6s.contains(&ip) {
+                    v6s.push(ip);
+                }
+            }
+        }
+    }
+    (v4s, v6s)
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -256,7 +296,10 @@ mod imp {
         InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
     };
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-    use windows::Win32::Networking::WinSock::{AF_INET, IN_ADDR, IN_ADDR_0, SOCKADDR_INET, SOCKADDR_IN};
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6,
+        SOCKADDR_IN6_0, SOCKADDR_INET,
+    };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const ADAPTER_NAME: &str = "Yamabiko";
@@ -265,6 +308,12 @@ mod imp {
     struct PhysicalGateway {
         luid_val: u64,
         next_hop: Ipv4Addr,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct PhysicalGatewayV6 {
+        luid_val: u64,
+        next_hop: Ipv6Addr,
     }
 
     pub struct WindowsTunDevice {
@@ -276,17 +325,20 @@ mod imp {
         installed_routes: Mutex<Vec<MIB_IPFORWARD_ROW2>>,
         ipv6_sink_installed: AtomicBool,
         dns_interceptor: Mutex<Option<Arc<PacketDNSInterceptor>>>,
-        server_ip: Mutex<Option<Ipv4Addr>>,
+        server_ips: Mutex<Vec<Ipv4Addr>>,
+        server_ipv6s: Mutex<Vec<Ipv6Addr>>,
         rule_mode: AtomicBool,
         allow_http3: AtomicBool,
         stopped: Arc<AtomicBool>,
     }
 
     impl WindowsTunDevice {
+        #[allow(clippy::too_many_arguments)]
         pub fn start(
             tun_addr_cidr: &str,
             mtu: usize,
             server_host: &str,
+            also_hosts: &[String],
             dns_servers: &[String],
             rule_mode: bool,
             allow_http3: bool,
@@ -340,7 +392,21 @@ mod imp {
                     .map_err(|e| format!("启动 WinTun 会话失败: {e}"))?,
             );
 
-            let srv_ip = resolve_server_ipv4(server_host);
+            let mut srv_ips = Vec::new();
+            let mut srv_ipv6s = Vec::new();
+            for h in std::iter::once(server_host).chain(also_hosts.iter().map(String::as_str)) {
+                let (v4s, v6s) = resolve_server_ips_all(h);
+                for ip in v4s {
+                    if !srv_ips.contains(&ip) {
+                        srv_ips.push(ip);
+                    }
+                }
+                for ip6 in v6s {
+                    if !srv_ipv6s.contains(&ip6) {
+                        srv_ipv6s.push(ip6);
+                    }
+                }
+            }
             let dev = Arc::new(Self {
                 adapter_name: ADAPTER_NAME.to_string(),
                 luid_val,
@@ -350,7 +416,8 @@ mod imp {
                 installed_routes: Mutex::new(Vec::new()),
                 ipv6_sink_installed: AtomicBool::new(false),
                 dns_interceptor: Mutex::new(None),
-                server_ip: Mutex::new(srv_ip),
+                server_ips: Mutex::new(srv_ips),
+                server_ipv6s: Mutex::new(srv_ipv6s),
                 rule_mode: AtomicBool::new(rule_mode),
                 allow_http3: AtomicBool::new(allow_http3),
                 stopped: Arc::new(AtomicBool::new(false)),
@@ -392,7 +459,8 @@ mod imp {
                         match dev_rd.session.receive_blocking() {
                             Ok(pkt) => {
                                 let now = Instant::now();
-                                let block_http3 = !allow_http3 && eng_rd.streams_available();
+                                let block_http3 = !dev_rd.allow_http3.load(Ordering::Acquire)
+                                    && eng_rd.streams_available();
                                 let mut batch = Vec::with_capacity(32);
                                 let mut local_replies = Vec::new();
                                 filter_outbound_tun_packet(
@@ -452,6 +520,7 @@ mod imp {
             let eng_watch = Arc::clone(&engine);
             rt.spawn(async move {
                 let mut last_gw = find_physical_default_gateway(dev_watch.luid_val);
+                let mut last_gw_v6 = find_physical_default_gateway_v6(dev_watch.luid_val);
                 let mut iv = tokio::time::interval(Duration::from_millis(1500));
                 iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
@@ -460,8 +529,13 @@ mod imp {
                         break;
                     }
                     let cur = find_physical_default_gateway(dev_watch.luid_val);
-                    if cur.is_some() && cur != last_gw {
+                    let cur_v6 = find_physical_default_gateway_v6(dev_watch.luid_val);
+                    let has_v6_targets = !dev_watch.server_ipv6s.lock().is_empty();
+                    let v4_changed = cur.is_some() && cur != last_gw;
+                    let v6_changed = has_v6_targets && cur_v6.is_some() && cur_v6 != last_gw_v6;
+                    if v4_changed || v6_changed {
                         last_gw = cur;
+                        last_gw_v6 = cur_v6;
                         let rm = dev_watch.rule_mode.load(Ordering::Acquire);
                         let _ = dev_watch.install_all_routes(rm);
                         eng_watch.handle_network_path_change();
@@ -474,6 +548,13 @@ mod imp {
 
         pub fn adapter_name(&self) -> &str {
             &self.adapter_name
+        }
+
+        pub fn set_allow_http3(&self, allow: bool) {
+            self.allow_http3.store(allow, Ordering::Release);
+            if let Some(ic) = self.dns_interceptor.lock().clone() {
+                ic.set_suppress_https_svcb(!allow);
+            }
         }
 
         pub fn deliver_inbound(&self, packets: Vec<Vec<u8>>) {
@@ -554,8 +635,9 @@ mod imp {
             let mut added = Vec::with_capacity(if rule_mode { 4200 } else { 16 });
 
             if let Some(gw) = phys {
-                // 1. Server host /32 bypass via physical gateway
-                if let Some(sip) = *self.server_ip.lock() {
+                // 1. Primary + also= server host /32 bypasses via physical gateway
+                let sips = self.server_ips.lock().clone();
+                for sip in sips {
                     if let Some(row) = add_ipv4_route(sip, 32, gw.next_hop, gw.luid_val, 5) {
                         added.push(row);
                     }
@@ -586,6 +668,19 @@ mod imp {
             }
             if let Some(r2) = add_ipv4_route(Ipv4Addr::new(128, 0, 0, 0), 1, Ipv4Addr::UNSPECIFIED, self.luid_val, 1) {
                 added.push(r2);
+            }
+
+            // 3b. Pin primary + also= IPv6 /128 bypasses via physical IPv6 gateway BEFORE sinking 2000::/3
+            //     into WinTun so IPv6 server / multipath endpoints never loop into Refuser6.
+            let sip6s = self.server_ipv6s.lock().clone();
+            if !sip6s.is_empty() {
+                if let Some(gw6) = find_physical_default_gateway_v6(self.luid_val) {
+                    for sip6 in sip6s {
+                        if let Some(row) = add_ipv6_route(sip6, 128, gw6.next_hop, gw6.luid_val, 5) {
+                            added.push(row);
+                        }
+                    }
+                }
             }
             *self.installed_routes.lock() = added;
 
@@ -696,6 +791,81 @@ mod imp {
         }
     }
 
+    fn find_physical_default_gateway_v6(exclude_luid: u64) -> Option<PhysicalGatewayV6> {
+        unsafe {
+            let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+            if GetIpForwardTable2(AF_INET6, &mut table).is_err() || table.is_null() {
+                return None;
+            }
+            let count = (*table).NumEntries as usize;
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+            let mut best: Option<(u32, PhysicalGatewayV6)> = None;
+            for r in rows {
+                let luid = r.InterfaceLuid.Value;
+                if luid == exclude_luid || r.Loopback {
+                    continue;
+                }
+                if r.DestinationPrefix.PrefixLength != 0 {
+                    continue;
+                }
+                let nh = Ipv6Addr::from(r.NextHop.Ipv6.sin6_addr.u.Byte);
+                if nh.is_loopback() {
+                    continue;
+                }
+                let metric = r.Metric;
+                if best.is_none_or(|(m, _)| metric < m) {
+                    best = Some((
+                        metric,
+                        PhysicalGatewayV6 {
+                            luid_val: luid,
+                            next_hop: nh,
+                        },
+                    ));
+                }
+            }
+            FreeMibTable(table as *const _);
+            best.map(|(_, gw)| gw)
+        }
+    }
+
+    fn make_sockaddr_ipv6(ip: Ipv6Addr) -> SOCKADDR_INET {
+        let mut sa = SOCKADDR_INET::default();
+        sa.Ipv6 = SOCKADDR_IN6 {
+            sin6_family: AF_INET6,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: IN6_ADDR {
+                u: IN6_ADDR_0 { Byte: ip.octets() },
+            },
+            Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+        };
+        sa
+    }
+
+    fn add_ipv6_route(
+        dest: Ipv6Addr,
+        prefix_len: u8,
+        next_hop: Ipv6Addr,
+        luid_val: u64,
+        metric: u32,
+    ) -> Option<MIB_IPFORWARD_ROW2> {
+        unsafe {
+            let mut row = MIB_IPFORWARD_ROW2::default();
+            InitializeIpForwardEntry(&mut row);
+            row.InterfaceLuid = NET_LUID_LH { Value: luid_val };
+            row.DestinationPrefix.Prefix = make_sockaddr_ipv6(dest);
+            row.DestinationPrefix.PrefixLength = prefix_len;
+            row.NextHop = make_sockaddr_ipv6(next_hop);
+            row.Metric = metric;
+            let rc = CreateIpForwardEntry2(&row);
+            if rc.is_ok() {
+                Some(row)
+            } else {
+                None
+            }
+        }
+    }
+
     fn make_sockaddr_ipv4(ip: Ipv4Addr) -> SOCKADDR_INET {
         let mut sa = SOCKADDR_INET::default();
         sa.Ipv4 = SOCKADDR_IN {
@@ -788,20 +958,6 @@ mod imp {
         let m = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
         Ipv4Addr::from(m)
     }
-
-    fn resolve_server_ipv4(host: &str) -> Option<Ipv4Addr> {
-        if let Ok(ip) = host.parse::<Ipv4Addr>() {
-            return Some(ip);
-        }
-        use std::net::ToSocketAddrs;
-        (host, 443)
-            .to_socket_addrs()
-            .ok()?
-            .find_map(|sa| match sa {
-                std::net::SocketAddr::V4(v4) => Some(*v4.ip()),
-                _ => None,
-            })
-    }
 }
 
 #[cfg(not(windows))]
@@ -810,10 +966,12 @@ mod imp {
     pub struct WindowsTunDevice;
 
     impl WindowsTunDevice {
+        #[allow(clippy::too_many_arguments)]
         pub fn start(
             _tun_addr_cidr: &str,
             _mtu: usize,
             _server_host: &str,
+            _also_hosts: &[String],
             _dns_servers: &[String],
             _rule_mode: bool,
             _allow_http3: bool,
@@ -823,6 +981,7 @@ mod imp {
             Err("TUN 模式仅在 Windows 上可用（当前非 Windows 平台请使用代理模式）".into())
         }
         pub fn adapter_name(&self) -> &str { "" }
+        pub fn set_allow_http3(&self, _allow: bool) {}
         pub fn deliver_inbound(&self, _packets: Vec<Vec<u8>>) {}
         pub fn set_rule_mode(
             self: &Arc<Self>,
@@ -982,5 +1141,16 @@ mod tests {
         assert!(err.contains("SHA-256"));
         let _ = std::fs::remove_file(&tmp_bad);
         assert!(verify_wintun_sha256(&tmp_bad).is_err());
+
+        // Endpoint IPv4/IPv6 literal resolution for primary + also= route pinning
+        let (v4a, v6a) = resolve_server_ips_all("198.51.100.10");
+        assert_eq!(v4a, vec![Ipv4Addr::new(198, 51, 100, 10)]);
+        assert!(v6a.is_empty());
+        let (v4b, v6b) = resolve_server_ips_all("2001:db8::2");
+        assert!(v4b.is_empty());
+        assert_eq!(v6b, vec!["2001:db8::2".parse::<Ipv6Addr>().unwrap()]);
+        let (v4c, v6c) = resolve_server_ips_all("[2001:db8::3]");
+        assert!(v4c.is_empty());
+        assert_eq!(v6c, vec!["2001:db8::3".parse::<Ipv6Addr>().unwrap()]);
     }
 }

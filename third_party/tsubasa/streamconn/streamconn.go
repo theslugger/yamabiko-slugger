@@ -24,15 +24,16 @@ const maxMsg = 0xFFFF
 
 // Conn turns a stream into a message conn: each WriteMsg emits one
 // length-prefixed message and each ReadMsg returns exactly one. A single reader
-// and a single writer may run concurrently (each path has its own lock); it is
-// not safe to have two concurrent readers or two concurrent writers.
+// and concurrent writers may run safely (reads use rmu, writes use wmu); it is
+// not safe to have two concurrent readers.
 type Conn struct {
-	c    net.Conn
-	max  int
-	rmu  sync.Mutex
-	hdr  [2]byte
-	wmu  sync.Mutex
-	wbuf []byte
+	c            net.Conn
+	max          int
+	rmu          sync.Mutex
+	hdr          [2]byte
+	wmu          sync.Mutex
+	wbuf         []byte
+	writeTimeout time.Duration
 }
 
 // New wraps c. max bounds an acceptable message length (clamped to [1,65535]);
@@ -78,6 +79,11 @@ func (s *Conn) WriteMsg(p []byte) error {
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
+	if s.writeTimeout > 0 {
+		if err := s.c.SetWriteDeadline(time.Now().Add(s.writeTimeout)); err != nil {
+			return err
+		}
+	}
 	need := 2 + len(p)
 	if cap(s.wbuf) < need {
 		s.wbuf = make([]byte, need)
@@ -102,6 +108,20 @@ func (s *Conn) WriteMsg(p []byte) error {
 
 func (s *Conn) SetReadDeadline(t time.Time) error  { return s.c.SetReadDeadline(t) }
 func (s *Conn) SetWriteDeadline(t time.Time) error { return s.c.SetWriteDeadline(t) }
+
+// SetWriteTimeout configures a per-WriteMsg deadline refreshed atomically under
+// wmu before every write, preventing one writer's deadline from expiring and
+// killing another concurrent writer (such as stream keepalives). A non-positive
+// duration disables it and clears any existing write deadline.
+func (s *Conn) SetWriteTimeout(d time.Duration) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	s.writeTimeout = d
+	if d <= 0 {
+		return s.c.SetWriteDeadline(time.Time{})
+	}
+	return nil
+}
 func (s *Conn) RemoteAddr() net.Addr               { return s.c.RemoteAddr() }
 func (s *Conn) LocalAddr() net.Addr                { return s.c.LocalAddr() }
 func (s *Conn) Close() error                       { return s.c.Close() }

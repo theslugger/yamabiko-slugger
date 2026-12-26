@@ -111,11 +111,11 @@ public enum TsubasaNodeProbe {
                 status: .unreachable, rttMs: nil, note: "地址无效"
             )
         }
-        if tr == "tcp" {
+        if tr == "tcp" || (look == "tls" && !isFakeTCP) {
             if let rtt = probeTCPConnect(endpoint: ep, timeoutSeconds: timeoutSeconds) {
                 return NodeProbeResult(
                     id: target.id, name: target.name, server: target.server, transport: target.transport,
-                    status: .reachable, rttMs: max(1, rtt), note: "TCP"
+                    status: .reachable, rttMs: max(1, rtt), note: look == "tls" ? "TLS" : "TCP"
                 )
             }
             return NodeProbeResult(
@@ -245,14 +245,15 @@ public enum TsubasaNodeProbe {
         guard rc == 0, let first = res else { return nil }
         defer { freeaddrinfo(res) }
 
-        let fd = Darwin.socket(first.pointee.ai_family, SOCK_DGRAM, IPPROTO_UDP)
+        let chosen = preferredAddrInfo(first)
+        let fd = Darwin.socket(chosen.pointee.ai_family, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
 
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
-        guard Darwin.connect(fd, first.pointee.ai_addr, first.pointee.ai_addrlen) == 0 else {
+        guard Darwin.connect(fd, chosen.pointee.ai_addr, chosen.pointee.ai_addrlen) == 0 else {
             return nil
         }
 
@@ -264,7 +265,12 @@ public enum TsubasaNodeProbe {
         let deadline = ContinuousClock.now + .milliseconds(Int(max(0.5, timeoutSeconds) * 1000.0))
 
         if look == "quic" && !cover.isEmpty {
-            guard let (hs, firstFlight) = try? MimicClientHandshake.start(psk: psk, serverName: cover) else {
+            // Omit CapBack on throwaway latency probes so servers don't retain the probed session at rest.
+            guard let (hs, firstFlight) = try? MimicClientHandshake.start(
+                psk: psk,
+                serverName: cover,
+                caps: TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capBack
+            ) else {
                 return nil
             }
             let sentAt = ContinuousClock.now
@@ -378,7 +384,8 @@ public enum TsubasaNodeProbe {
         }
         defer { freeaddrinfo(res) }
 
-        let fd = Darwin.socket(first.pointee.ai_family, SOCK_STREAM, IPPROTO_TCP)
+        let chosen = preferredAddrInfo(first)
+        let fd = Darwin.socket(chosen.pointee.ai_family, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
 
@@ -386,7 +393,7 @@ public enum TsubasaNodeProbe {
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
         let start = ContinuousClock.now
-        let crc = Darwin.connect(fd, first.pointee.ai_addr, first.pointee.ai_addrlen)
+        let crc = Darwin.connect(fd, chosen.pointee.ai_addr, chosen.pointee.ai_addrlen)
         if crc == 0 {
             return Int((durationSeconds(.now - start) * 1000.0).rounded())
         }
@@ -401,5 +408,18 @@ public enum TsubasaNodeProbe {
             return nil
         }
         return Int((durationSeconds(.now - start) * 1000.0).rounded())
+    }
+
+    /// Prefers IPv4 (`AF_INET`) over IPv6 when resolving dual-stack hostnames so broken/filtered
+    /// client IPv6 networks don't cause false probe timeouts.
+    private static func preferredAddrInfo(_ head: UnsafeMutablePointer<addrinfo>) -> UnsafeMutablePointer<addrinfo> {
+        var cur: UnsafeMutablePointer<addrinfo>? = head
+        while let node = cur {
+            if node.pointee.ai_family == AF_INET {
+                return node
+            }
+            cur = node.pointee.ai_next
+        }
+        return head
     }
 }

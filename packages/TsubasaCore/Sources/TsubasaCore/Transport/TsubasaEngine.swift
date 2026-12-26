@@ -41,7 +41,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.3.0-swift"
+    public static let engineVersion = "3.3.1-swift"
 
     /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
     /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
@@ -636,13 +636,13 @@ public final class TsubasaEngine: @unchecked Sendable {
     }
 
     private func ensureStreamConn() -> StreamConn? {
-        let fast = stateLock.withLock { st -> (running: Bool, link: TsubasaLink?, server: String?, cur: ActiveStreamConn?) in
+        let fast = stateLock.withLock { st -> (running: Bool, link: TsubasaLink?, server: String?, cur: ActiveStreamConn?, keepaliveSec: Double) in
             guard st.running, st.transport.isDatagram, let link = st.link,
                   link.hasCapability(TsubasaCrypto.capStream),
                   let server = st.config?.server else {
-                return (false, nil, nil, nil)
+                return (false, nil, nil, nil, 0)
             }
-            return (true, link, server, st.activeStream?.server == server ? st.activeStream : nil)
+            return (true, link, server, st.activeStream?.server == server ? st.activeStream : nil, st.keepaliveSec)
         }
         guard fast.running, let link = fast.link, let server = fast.server else { return nil }
         if let cur = fast.cur, !cur.conn.isClosed {
@@ -696,6 +696,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             initialMSS: initMSS > 0 ? initMSS : 1200,
             tailRepair: true,
             idleTimeoutSeconds: 0.0,
+            keepaliveSeconds: (fast.keepaliveSec > 0 && link.peerAnnounced(TsubasaCrypto.capBack)) ? 0.0 : nil,
             log: { [weak self] msg in
                 self?.logger.log(msg)
             }
@@ -1068,7 +1069,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         let effectiveLookName = cfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? cfg.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
             : cfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let extraEndpoints = cfg.also.compactMap { ServerEndpoint.parse($0) }
+        let extraEndpoints = cfg.also.compactMap { ServerEndpoint.parseWithDefaultPort($0, defaultPort: endpoint.port) }
 
         let (link, wire, rttMs) = try UDPMultiPath.dialAndHandshake(
             endpoint: endpoint,
@@ -1141,6 +1142,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             },
             shouldRunPeriodic: { [weak self] in
                 self?.isActiveForPeriodicWork() ?? false
+            },
+            watched: { [weak self] in
+                self?.currentStreamCap(TsubasaCrypto.cap312) ?? false
             },
             log: { [weak self] msg in
                 self?.logger.log(msg)
@@ -1505,7 +1509,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
         }
 
-        // Dedicated gen = 0 never collides with SizeWindowCalibrator (which starts at gen = 1).
+        // Dedicated canary gen = UInt32.max avoids colliding with SizeWindowCalibrator (gen >= 1)
+        // AND Cap312 passive length-drop recalibration signals (which reserve gen == 0).
+        let canaryGen = UInt32.max
         let canarySpecs = [ProbeSpec(size: 64, count: 2)]
 
         for i in 1...neededProbes {
@@ -1517,7 +1523,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                     st.running && !st.sleeping && st.udpCanaryLinkID == linkID && !st.udpCanaryVerified
                 }
                 guard stillActive else { return }
-                if sendProbeReq, let req = try? link.encodeProbeReq(gen: 0, specs: canarySpecs) {
+                if sendProbeReq, let req = try? link.encodeProbeReq(gen: canaryGen, specs: canarySpecs) {
                     // Always send PROBEREQ at packet #6 regardless of singlePath/multiPath:
                     // servers immediately answer PROBEREQ with 2 PROBE frames even before acksOn
                     // activates or when a periodic ACK is lost in downlink burst loss.
@@ -1538,7 +1544,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                     st.running && !st.sleeping && st.udpCanaryLinkID == linkID && !st.udpCanaryVerified
                 }
                 guard stillActive else { return }
-                if let req = try? link.encodeProbeReq(gen: 0, specs: canarySpecs) {
+                if let req = try? link.encodeProbeReq(gen: canaryGen, specs: canarySpecs) {
                     wire.send(req)
                 } else {
                     let (pkt, _) = link.keepaliveOn(path: 0)
@@ -1843,7 +1849,12 @@ public final class TsubasaEngine: @unchecked Sendable {
                 case .probe(let gen, let size):
                     sawRealProgress = true
                     sawProbe = true
-                    calibrator?.onProbe(gen: gen, size: size)
+                    if gen == 0 {
+                        // Cap312 passive length-drop recalibration signal (`Lengths`).
+                        calibrator?.look()
+                    } else {
+                        calibrator?.onProbe(gen: gen, size: size)
+                    }
                 }
             }
         }
@@ -2125,13 +2136,14 @@ public final class TsubasaEngine: @unchecked Sendable {
             sendWire(w, over: transport)
         }
 
-        // 4. Wire v2 trailing TLV reports, declaration retries, & passive length-drop PROBE round 0
+        // 4. Wire v2 trailing TLV reports, declaration retries, & passive length-drop calibration (`Lengths`)
         let dataAge = durationSeconds(now - lastData)
         let hsAge = durationSeconds(now - lastHS)
         if link.hasCapability(TsubasaCrypto.cap312) {
             let vanished = link.popVanishedLength()
-            if vanished > 0, let probe = link.encodeProbe(gen: 0, targetWire: vanished) {
-                sendWire(probe, over: transport)
+            if vanished > 0 {
+                logger.log("lengths: passive length-drop detected near \(vanished)B -> triggering calibration")
+                stateLock.withLock { $0.calibrator }?.look()
             }
         }
         if link.isDue {

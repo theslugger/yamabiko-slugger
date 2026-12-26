@@ -60,7 +60,7 @@ class TsubasaEngine(
     private val tcpProtector: ((Socket) -> Boolean)? = null
 ) {
     companion object {
-        const val ENGINE_VERSION = "3.3.0-kotlin"
+        const val ENGINE_VERSION = "3.3.1-kotlin"
         private const val IDLE_QUIET_SECONDS = 5.5
         private const val STREAM_IDLE_SECONDS = 120.0
         private const val STREAM_KEEPALIVE_SECONDS = 20.0
@@ -491,8 +491,8 @@ class TsubasaEngine(
         if (token == 0L || token == prevToken) {
             token = ((token + 1L) and 0xFFFF_FFFFL).let { if (it == 0L) 1L else it }
         }
-        val streamKaSec = if (keepaliveSec > 0.0 && lk.hasCapability(TsubasaCrypto.CAP_BACK)) {
-            0.0 // Session keepalives handle liveness under CapBack (`rest.go:116`)
+        val streamKaSec = if (keepaliveSec > 0.0 && lk.peerAnnounced(TsubasaCrypto.CAP_BACK)) {
+            0.0 // Session keepalives handle liveness on v312+ servers announcing CapBack (`rest.go:115`)
         } else {
             STREAM_KEEPALIVE_SECONDS
         }

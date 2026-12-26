@@ -371,6 +371,39 @@ class YamabikoVpnService : VpnService() {
             .setMtu(mtu)
             .addAddress(tunIP, prefixLen)
 
+        // Collect primary + also= server IPv4/IPv6 addresses so multipath & IPv6 endpoints never loop into TUN.
+        val primaryPort = ServerEndpoint.parse(cfg.server)?.port ?: 15300
+        val endpointHosts = LinkedHashSet<String>()
+        if (serverHost.isNotBlank()) endpointHosts.add(serverHost.trim())
+        for (extra in cfg.also) {
+            ServerEndpoint.parseWithDefaultPort(extra, primaryPort)?.host?.takeIf { it.isNotBlank() }?.let {
+                endpointHosts.add(it)
+            }
+        }
+        val excludedServerV4 = LinkedHashSet<Long>()
+        val excludedServerV6 = LinkedHashSet<InetAddress>()
+        for (host in endpointHosts) {
+            val v4 = SplitRules.parseIPv4HostOrder(host)
+            if (v4 != null) {
+                excludedServerV4.add(v4)
+            } else {
+                try {
+                    for (addr in InetAddress.getAllByName(host)) {
+                        val raw = addr.address
+                        if (raw.size == 4) {
+                            val ip4 = ((raw[0].toLong() and 0xFF) shl 24) or
+                                ((raw[1].toLong() and 0xFF) shl 16) or
+                                ((raw[2].toLong() and 0xFF) shl 8) or
+                                (raw[3].toLong() and 0xFF)
+                            excludedServerV4.add(ip4)
+                        } else if (raw.size == 16) {
+                            excludedServerV6.add(addr)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
         // Add IPv6 sink address & route so IPv6 traffic enters TUN (answered immediately by Refuser6
         // with TCPv6 RST / ICMPv6 Unreachable instead of leaking outside VPN).
         try {
@@ -379,6 +412,9 @@ class YamabikoVpnService : VpnService() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 try { b.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10)) } catch (_: Exception) {}
                 try { b.excludeRoute(IpPrefix(InetAddress.getByName("ff00::"), 8)) } catch (_: Exception) {}
+                for (ip6 in excludedServerV6) {
+                    try { b.excludeRoute(IpPrefix(ip6, 128)) } catch (_: Exception) {}
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "IPv6 sink route setup skipped: ${e.message}")
@@ -418,7 +454,9 @@ class YamabikoVpnService : VpnService() {
             IPv4CIDR(SplitRules.parseIPv4HostOrder("100.64.0.0")!!, 10),
             IPv4CIDR(SplitRules.parseIPv4HostOrder("224.0.0.0")!!, 4)
         )
-        SplitRules.parseIPv4HostOrder(serverHost)?.let { baseExcludes.add(IPv4CIDR(it, 32)) }
+        for (ip4 in excludedServerV4) {
+            baseExcludes.add(IPv4CIDR(ip4, 32))
+        }
 
         val tunNetAddr = computeNetworkAddress(tunIP, prefixLen)
 

@@ -46,7 +46,7 @@ public final class MimicClientHandshake {
     public static func start(
         psk: Data,
         serverName: String,
-        caps: UInt64 = TsubasaCrypto.allCapabilities | TsubasaCrypto.capBack,
+        caps: UInt64 = TsubasaCrypto.allCapabilities,
         shape: MimicShape = .default,
         pathJoin: PathJoin? = nil,
         returns: Bool = false

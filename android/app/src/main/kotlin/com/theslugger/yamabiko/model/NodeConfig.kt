@@ -56,12 +56,16 @@ data class NodeConfig(
         get() = when (look.trim().lowercase()) {
             "quic" -> "QUIC 浏览器拟态 (Chrome)"
             "tls" -> "TLS 浏览器拟态 (Chrome)"
-            else -> when (obfsPrefix.lowercase()) {
-                "quic" -> "QUIC 伪装"
-                "dtls" -> "DTLS 伪装"
-                "tls" -> "TLS 伪装"
-                "none", "plain" -> "随机流"
-                else -> "QUIC 伪装"
+            else -> if (!obfsEnabled) {
+                "无混淆 (直连)"
+            } else {
+                when (obfsPrefix.lowercase()) {
+                    "quic" -> "QUIC 伪装"
+                    "dtls" -> "DTLS 伪装"
+                    "tls" -> "TLS 伪装"
+                    "none", "plain" -> "随机流"
+                    else -> "QUIC 伪装"
+                }
             }
         }
 
@@ -69,12 +73,16 @@ data class NodeConfig(
         get() = when (look.trim().lowercase()) {
             "quic" -> "Chrome QUIC"
             "tls" -> "Chrome TLS"
-            else -> when (obfsPrefix.lowercase()) {
-                "quic" -> "QUIC"
-                "dtls" -> "DTLS"
-                "tls" -> "TLS"
-                "none", "plain" -> "随机流"
-                else -> "QUIC"
+            else -> if (!obfsEnabled) {
+                "无混淆"
+            } else {
+                when (obfsPrefix.lowercase()) {
+                    "quic" -> "QUIC"
+                    "dtls" -> "DTLS"
+                    "tls" -> "TLS"
+                    "none", "plain" -> "随机流"
+                    else -> "QUIC"
+                }
             }
         }
 
@@ -105,6 +113,8 @@ data class NodeConfig(
                 if (obfsEnabled) {
                     val p = obfsPrefix.ifEmpty { "quic" }.lowercase()
                     params.add("obfs=$p")
+                } else {
+                    params.add("obfs=off")
                 }
                 val sni = tcpSNI.trim()
                 if (sni.isNotEmpty()) params.add("sni=${URLEncoder.encode(sni, "UTF-8")}")
@@ -114,7 +124,11 @@ data class NodeConfig(
                 params.add("transport=$tr")
             }
             val hop = portHop.trim()
-            if (hop.isNotEmpty()) params.add("hop=${URLEncoder.encode(hop, "UTF-8")}")
+            if (hop.isNotEmpty()) {
+                params.add("hop=${URLEncoder.encode(hop, "UTF-8")}")
+            } else {
+                params.add("hop=off")
+            }
             val ft = fakeTCPPort.trim()
             if (ft.isNotEmpty()) params.add("faketcp=${URLEncoder.encode(ft, "UTF-8")}")
             val tun = tunAddr.trim()
@@ -306,9 +320,16 @@ data class NodeConfig(
                             .trim().lowercase()
                         val v = if (eqIdx >= 0) decodePercent(pair.substring(eqIdx + 1), plusAsSpace = true).trim() else ""
                         when (k) {
-                            "obfs" -> if (v.isNotEmpty()) {
-                                obfsEnabled = true
-                                obfsPrefix = v.lowercase()
+                            "obfs" -> {
+                                val ov = v.lowercase()
+                                if (ov == "off" || ov == "0" || ov == "false") {
+                                    obfsEnabled = false
+                                    obfsPrefix = ""
+                                } else if (ov.isNotEmpty()) {
+                                    // Note: obfs=none / obfs=plain selects ObfsMode.PLAIN (random stream without prefix).
+                                    obfsEnabled = true
+                                    obfsPrefix = ov
+                                }
                             }
                             "look" -> when (val lv = v.lowercase()) {
                                 "quic", "tls" -> {

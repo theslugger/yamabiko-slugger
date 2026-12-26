@@ -123,7 +123,7 @@ impl fmt::Debug for TunnelConfig {
 
 impl TunnelConfig {
     pub fn is_rule_mode(&self) -> bool {
-        self.routing_policy.to_ascii_lowercase() != "global"
+        !self.routing_policy.eq_ignore_ascii_case("global")
     }
 
     pub fn is_look_quic(&self) -> bool {
@@ -148,11 +148,7 @@ impl TunnelConfig {
         if c.tun_mtu < 576 || c.tun_mtu > 1500 {
             c.tun_mtu = 1280;
         }
-        if c.paths < 1 {
-            c.paths = 1;
-        } else if c.paths > 8 {
-            c.paths = 8;
-        }
+        c.paths = c.paths.clamp(1, 8);
         if c.fec_gen < 1 {
             c.fec_gen = 16;
         }
@@ -194,13 +190,55 @@ impl ServerEndpoint {
             });
         }
         let (host, port_str) = s.rsplit_once(':')?;
+        // Reject unbracketed IPv6 literals (multiple colons) so "2001:db8::2" isn't split into ("2001:db8:", 2).
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
         let port: u16 = port_str.parse().ok()?;
-        if host.is_empty() || port == 0 {
+        if port == 0 {
             return None;
         }
         Some(Self {
             host: host.to_string(),
             port,
+        })
+    }
+
+    /// Parses either `host:port`, `[ipv6]:port`, or a portless `host` / `ipv6` / `[ipv6]`
+    /// entry (matching upstream `also=` syntax) using `default_port` when no port is given.
+    pub fn parse_with_default_port(raw: &str, default_port: u16) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Some(ep) = Self::parse(s) {
+            return Some(ep);
+        }
+        if default_port == 0 {
+            return None;
+        }
+        if let Some(rest) = s.strip_prefix('[') {
+            let host = rest.strip_suffix(']')?.trim();
+            if host.is_empty() || host.contains('[') || host.contains(']') {
+                return None;
+            }
+            return Some(Self {
+                host: host.to_string(),
+                port: default_port,
+            });
+        }
+        if s.contains('[') || s.contains(']') {
+            return None;
+        }
+        // Single colon without a valid port (e.g. "1.2.3.4:99999" or "host:0") is malformed;
+        // bare IPv6 literals always contain >= 2 colons.
+        let colon_count = s.bytes().filter(|&b| b == b':').count();
+        if colon_count == 1 {
+            return None;
+        }
+        Some(Self {
+            host: s.to_string(),
+            port: default_port,
         })
     }
 }

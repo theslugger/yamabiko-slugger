@@ -10,6 +10,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.3.1] - 2026-12-26
+
+### Windows WinDivert Fake-TCP & Daemon Control
+- **Full Windows WinDivert Fake-TCP Wiring (`FakeTcpTransport`)**: Wired `WinDivertSocket` (`faketcp_win.rs`) through `FakeTcpTransport` (`tsubasa-core/src/transport/faketcp.rs`) into `TsubasaEngine` and `yamabiko-daemon` with peer-RST `FakeTcpDisconnectGate` + backoff reconnect, failover silence watchdog, `AutoWire` (`faketcp-auto`) v312, graceful fallback to UDP / TCP-TLS when non-elevated or when user-supplied WinDivert is absent, and deterministic loopback/mock `FakeTcpDialer` tests. **WinDivert binaries remain strictly unbundled** (users supply their own official WHQL-signed WinDivert 2.2+).
+- **Live HTTP/3 Toggle (`POST /http3`)**: Wired live `POST /http3` control endpoint and Windows UI toggle so **"Allow HTTP/3"** updates active TUN sessions without reconnecting.
+
+### Cross-Platform IPv6, `obfs=off`, Upstream `-link` & Protocol Parity Fixes
+- **IPv6 `URLComponents` & `/128` TUN Bypass Pinning**: Fixed bracketed IPv6 host round-tripping in `tsubasa://` URI parsing/export (`URLComponents` / `ServerEndpoint`) and added primary + `also=` IPv6 `/128` (alongside IPv4 `/32`) TUN bypass route pinning across iOS (`PacketTunnelProvider`), macOS (`UTUNDevice`), Android (`YamabikoVpnService`), and Windows (`tun_win.rs`).
+- **`obfs=off` / `obfs=none` UI & Upstream `-link` `portHop` Fixes**: Fixed `obfs=off` (and Android `obfs=none`) handling in URI parsers and node editors across platforms, and fixed upstream `-link` `hop=off` / `portHop` import & serialization compatibility.
+- **Swift Protocol & Probe Refinements (`packages/TsubasaCore`)**: Aligned Swift `Calibrator` with upstream `PROBE(gen=0)` and `look()` / `watched()`, wired `Cap310` / `fAgain (0x12)` in `StreamConn`, added non-reentrant nested FEC guards in `TsubasaLink`, and stripped `CapBack` on throwaway `NodeProbe` `look=quic` latency probes so servers never retain probed sessions as `comesBack` at rest.
+- **Android `TCPTLSStream` Capability Alignment**: Aligned Android `TCPTLSStream` mimic capabilities (`CAP_PQ | CAP_310 | CAP_312`) and confirmed `CAP_BACK` is only announced on `look=quic` UDP paths across all native clients.
+
+### Linux Server (`0fcb1e0` / `312.25-yamabiko`) & Installer Hardening
+- Synced vendored `third_party/tsubasa/` and `scripts/install-node.sh` (`TSUBASA_COMMIT=0fcb1e0`) to upstream `AFK-in-RL/tsubasa` `0fcb1e0` post-`v312.25` optimizations: zero-allocation FEC block recovery, Stream tally/stripe/report refinements, and `briefFlight` interactive stripe pacing.
+- Added bounded write timeouts in `streamconn/streamconn.go` to prevent stalled TCP/TLS peers from pinning relay writers, and hardened `scripts/install-node.sh` `--upgrade` handling.
+- **Versioning**: Bumped client releases to **`3.3.1`** (`3.3.1-swift`, `3.3.1-kotlin`, `3.3.1-rust`, build/versionCode **`36`**).
+
+---
+
 ## [3.3.0] - 2026-12-25
 
 ### Upstream `v312.25` Protocol Core (`Cap312`, `CapBack` & Wire Interop Fixes)

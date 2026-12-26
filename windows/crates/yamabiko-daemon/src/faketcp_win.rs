@@ -13,14 +13,18 @@
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tsubasa_core::{
+    FakeTcpDialer, FakeTcpTransport, RawFakeTcpOpenError, RawFakeTcpOpener, RawFakeTcpSocket,
+};
 
 pub const WINDIVERT_DLL_NAME: &str = "WinDivert.dll";
 pub const WINDIVERT_SYS_NAME: &str = "WinDivert64.sys";
-#[allow(dead_code)]
+#[cfg(any(windows, test))]
 pub const WINDIVERT_BATCH_MAX: usize = 255;
 
 /// Builds the exact `WINDIVERT_LAYER_NETWORK` filter string matching Go `raw_windows.go` (IPv4 + IPv6).
-#[allow(dead_code)]
+#[cfg(any(windows, test))]
 pub fn windivert_filter(local_port: u16, peer: Option<(IpAddr, u16)>) -> String {
     match peer {
         Some((IpAddr::V4(ip), port)) => format!(
@@ -35,7 +39,7 @@ pub fn windivert_filter(local_port: u16, peer: Option<(IpAddr, u16)>) -> String 
 
 /// Splits concatenated IPv4/IPv6 packets returned by a single `WinDivertRecvEx` batch call
 /// (`raw_windows.go:167-177`).
-#[allow(dead_code)]
+#[cfg(any(windows, test))]
 pub fn split_windivert_batch(mut buf: &[u8]) -> Vec<&[u8]> {
     const IPV4_HDR: usize = 20;
     const IPV6_HDR: usize = 40;
@@ -109,8 +113,8 @@ pub fn verify_windivert_files(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum FakeTcpAvailability {
+    #[cfg_attr(not(windows), allow(dead_code))]
     Available {
         dll_path: PathBuf,
         sys_path: PathBuf,
@@ -134,7 +138,6 @@ impl FakeTcpAvailability {
 }
 
 /// Checks whether Fake-TCP can run in the current daemon process without loading any DLL.
-#[allow(dead_code)]
 pub fn probe_windivert_availability(
     is_service: bool,
     expected_dll_sha256: Option<&str>,
@@ -183,7 +186,6 @@ pub fn probe_windivert_availability(
 mod imp {
     use super::*;
     use core::ffi::{c_char, c_void};
-    use parking_lot::RwLock;
     use std::ffi::CString;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -286,7 +288,6 @@ mod imp {
         }
     }
 
-    #[allow(dead_code)]
     pub struct WinDivertSocket {
         module: *mut c_void,
         handle: isize,
@@ -296,30 +297,33 @@ mod imp {
         fn_shutdown: FnShutdown,
         fn_close: FnClose,
         closed: AtomicBool,
-        close_lock: RwLock<()>,
     }
 
-    // SAFETY: WinDivert handles are thread-safe for concurrent recv/send and shutdown/close is
-    // serialized by `close_lock`.
+    // SAFETY: WinDivert handles are thread-safe for concurrent recv/send/shutdown; `WinDivertClose`
+    // and `FreeLibrary` run exclusively inside `Drop` once the last `Arc<WinDivertSocket>` drops
+    // (meaning zero in-flight `send` / `recv` / `recv_batch` calls can exist).
     unsafe impl Send for WinDivertSocket {}
     unsafe impl Sync for WinDivertSocket {}
 
     impl WinDivertSocket {
-        #[allow(dead_code)]
         pub fn open(
             local_port: u16,
             peer: Option<(IpAddr, u16)>,
             expected_dll_sha256: Option<&str>,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, RawFakeTcpOpenError> {
             if !cfg!(any(target_arch = "x86_64", target_arch = "x86")) {
-                return Err("WinDivert 仅支持 Windows x64/x86 架构".into());
+                return Err(RawFakeTcpOpenError::DriverUnavailable(
+                    "WinDivert 仅支持 Windows x64/x86 架构".into(),
+                ));
             }
-            let cur_exe = std::env::current_exe()
-                .map_err(|e| format!("无法获取当前程序路径: {e}"))?;
-            let dir = cur_exe
-                .parent()
-                .ok_or_else(|| "无法解析当前程序目录".to_string())?;
-            let (dll_path, _sys_path) = verify_windivert_files(dir, expected_dll_sha256)?;
+            let cur_exe = std::env::current_exe().map_err(|e| {
+                RawFakeTcpOpenError::DriverUnavailable(format!("无法获取当前程序路径: {e}"))
+            })?;
+            let dir = cur_exe.parent().ok_or_else(|| {
+                RawFakeTcpOpenError::DriverUnavailable("无法解析当前程序目录".into())
+            })?;
+            let (dll_path, _sys_path) = verify_windivert_files(dir, expected_dll_sha256)
+                .map_err(RawFakeTcpOpenError::DriverUnavailable)?;
 
             let mut wide: Vec<u16> = dll_path.as_os_str().encode_wide().collect();
             wide.push(0);
@@ -332,61 +336,75 @@ mod imp {
             };
             if module.is_null() {
                 let err = unsafe { GetLastError() };
-                return Err(format!(
+                return Err(RawFakeTcpOpenError::DriverUnavailable(format!(
                     "加载 {} 失败 (Win32 error {err})",
                     dll_path.display()
-                ));
+                )));
             }
 
-            let load_procs = || -> Result<
-                (
-                    FnOpen,
-                    FnRecv,
-                    Option<FnRecvEx>,
-                    Option<FnSetParam>,
-                    FnSend,
-                    FnShutdown,
-                    FnClose,
-                ),
-                String,
-            > {
+            struct WinDivertProcs {
+                open: FnOpen,
+                recv: FnRecv,
+                recv_ex: Option<FnRecvEx>,
+                set_param: Option<FnSetParam>,
+                send: FnSend,
+                shutdown: FnShutdown,
+                close: FnClose,
+            }
+            let load_procs = || -> Result<WinDivertProcs, String> {
                 unsafe {
-                    Ok((
-                        resolve_symbol(module, b"WinDivertOpen\0")?,
-                        resolve_symbol(module, b"WinDivertRecv\0")?,
-                        resolve_optional_symbol(module, b"WinDivertRecvEx\0"),
-                        resolve_optional_symbol(module, b"WinDivertSetParam\0"),
-                        resolve_symbol(module, b"WinDivertSend\0")?,
-                        resolve_symbol(module, b"WinDivertShutdown\0")?,
-                        resolve_symbol(module, b"WinDivertClose\0")?,
-                    ))
+                    Ok(WinDivertProcs {
+                        open: resolve_symbol(module, b"WinDivertOpen\0")?,
+                        recv: resolve_symbol(module, b"WinDivertRecv\0")?,
+                        recv_ex: resolve_optional_symbol(module, b"WinDivertRecvEx\0"),
+                        set_param: resolve_optional_symbol(module, b"WinDivertSetParam\0"),
+                        send: resolve_symbol(module, b"WinDivertSend\0")?,
+                        shutdown: resolve_symbol(module, b"WinDivertShutdown\0")?,
+                        close: resolve_symbol(module, b"WinDivertClose\0")?,
+                    })
                 }
             };
-            let (fn_open, fn_recv, fn_recv_ex, fn_set_param, fn_send, fn_shutdown, fn_close) =
-                match load_procs() {
-                    Ok(procs) => procs,
-                    Err(e) => {
-                        unsafe { FreeLibrary(module) };
-                        return Err(e);
-                    }
-                };
+            let WinDivertProcs {
+                open: fn_open,
+                recv: fn_recv,
+                recv_ex: fn_recv_ex,
+                set_param: fn_set_param,
+                send: fn_send,
+                shutdown: fn_shutdown,
+                close: fn_close,
+            } = match load_procs() {
+                Ok(procs) => procs,
+                Err(e) => {
+                    unsafe { FreeLibrary(module) };
+                    return Err(RawFakeTcpOpenError::DriverUnavailable(e));
+                }
+            };
 
             let filter_str = windivert_filter(local_port, peer);
-            let filter_c = CString::new(filter_str)
-                .map_err(|_| "WinDivert 过滤表达式包含非法空字节".to_string())?;
+            let filter_c = match CString::new(filter_str) {
+                Ok(c) => c,
+                Err(_) => {
+                    unsafe { FreeLibrary(module) };
+                    return Err(RawFakeTcpOpenError::Failed(
+                        "WinDivert 过滤表达式包含非法空字节".into(),
+                    ));
+                }
+            };
             let handle =
                 unsafe { fn_open(filter_c.as_ptr(), WINDIVERT_LAYER_NETWORK, 0, 0) };
             if handle == INVALID_HANDLE_VALUE || handle == 0 {
                 let err = unsafe { GetLastError() };
                 unsafe { FreeLibrary(module) };
                 return Err(match err {
-                    ERROR_ACCESS_DENIED => {
-                        "Fake-TCP 需要管理员权限以加载 WinDivert 驱动 (ERROR_ACCESS_DENIED)".into()
-                    }
-                    ERROR_FILE_NOT_FOUND => {
-                        "WinDivert64.sys 未位于 WinDivert.dll 同级目录 (ERROR_FILE_NOT_FOUND)".into()
-                    }
-                    _ => format!("WinDivertOpen 失败 (Win32 error {err})"),
+                    ERROR_ACCESS_DENIED => RawFakeTcpOpenError::DriverUnavailable(
+                        "Fake-TCP 需要管理员权限以加载 WinDivert 驱动 (ERROR_ACCESS_DENIED)".into(),
+                    ),
+                    ERROR_FILE_NOT_FOUND => RawFakeTcpOpenError::DriverUnavailable(
+                        "WinDivert64.sys 未位于 WinDivert.dll 同级目录 (ERROR_FILE_NOT_FOUND)".into(),
+                    ),
+                    _ => RawFakeTcpOpenError::DriverUnavailable(format!(
+                        "WinDivertOpen 失败 (Win32 error {err})"
+                    )),
                 });
             }
 
@@ -407,13 +425,10 @@ mod imp {
                 fn_shutdown,
                 fn_close,
                 closed: AtomicBool::new(false),
-                close_lock: RwLock::new(()),
             })
         }
 
-        #[allow(dead_code)]
         pub fn send(&self, pkt: &[u8]) -> Result<(), String> {
-            let _guard = self.close_lock.read();
             if self.closed.load(Ordering::Acquire) {
                 return Err("WinDivert 句柄已关闭".into());
             }
@@ -444,8 +459,10 @@ mod imp {
 
         /// Batched receive using `WinDivertRecvEx` (up to 255 packets per syscall on x86_64),
         /// transparently falling back to single-packet `WinDivertRecv` if the DLL lacks `WinDivertRecvEx`.
-        #[allow(dead_code)]
         pub fn recv_batch(&self, buf: &mut [u8]) -> Result<Vec<Vec<u8>>, String> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err("WinDivert 句柄已关闭".into());
+            }
             if let Some(recv_ex) = self.fn_recv_ex {
                 let mut addrs = [WinDivertAddress::default(); WINDIVERT_BATCH_MAX];
                 loop {
@@ -485,10 +502,12 @@ mod imp {
             Ok(vec![buf[..n].to_vec()])
         }
 
-        #[allow(dead_code)]
         pub fn recv(&self, buf: &mut [u8]) -> Result<usize, String> {
             let mut addr = WinDivertAddress::default();
             loop {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err("WinDivert 句柄已关闭".into());
+                }
                 let mut n: u32 = 0;
                 let ok = unsafe {
                     (self.fn_recv)(
@@ -513,15 +532,12 @@ mod imp {
             }
         }
 
-        #[allow(dead_code)]
+        /// Halts packet diversion and unblocks any in-flight `recv`/`recv_batch` immediately.
+        /// Actual `WinDivertClose` + `FreeLibrary` occur safely in `Drop` after all `Arc` clones exit.
         pub fn close(&self) {
             if !self.closed.swap(true, Ordering::AcqRel) {
                 unsafe {
                     let _ = (self.fn_shutdown)(self.handle, WINDIVERT_SHUTDOWN_BOTH);
-                }
-                let _guard = self.close_lock.write();
-                unsafe {
-                    let _ = (self.fn_close)(self.handle);
                 }
             }
         }
@@ -530,6 +546,9 @@ mod imp {
     impl Drop for WinDivertSocket {
         fn drop(&mut self) {
             self.close();
+            unsafe {
+                let _ = (self.fn_close)(self.handle);
+            }
             if !self.module.is_null() {
                 unsafe {
                     let _ = FreeLibrary(self.module);
@@ -544,41 +563,70 @@ mod imp {
 mod imp {
     use super::*;
 
-    #[allow(dead_code)]
     pub struct WinDivertSocket;
 
     impl WinDivertSocket {
-        #[allow(dead_code)]
         pub fn open(
             _local_port: u16,
             _peer: Option<(IpAddr, u16)>,
             _expected_dll_sha256: Option<&str>,
-        ) -> Result<Self, String> {
-            Err("Fake-TCP WinDivert 驱动仅支持 Windows 系统服务（管理员权限）".into())
+        ) -> Result<Self, RawFakeTcpOpenError> {
+            Err(RawFakeTcpOpenError::DriverUnavailable(
+                "Fake-TCP WinDivert 驱动仅支持 Windows 系统服务（管理员权限）".into(),
+            ))
         }
 
-        #[allow(dead_code)]
         pub fn send(&self, _pkt: &[u8]) -> Result<(), String> {
             Err("Fake-TCP WinDivert 仅支持 Windows".into())
         }
 
-        #[allow(dead_code)]
-        pub fn recv(&self, _buf: &mut [u8]) -> Result<usize, String> {
-            Err("Fake-TCP WinDivert 仅支持 Windows".into())
-        }
-
-        #[allow(dead_code)]
         pub fn recv_batch(&self, _buf: &mut [u8]) -> Result<Vec<Vec<u8>>, String> {
             Err("Fake-TCP WinDivert 仅支持 Windows".into())
         }
 
-        #[allow(dead_code)]
         pub fn close(&self) {}
     }
 }
 
-#[allow(unused_imports)]
 pub use imp::WinDivertSocket;
+
+impl RawFakeTcpSocket for WinDivertSocket {
+    fn send_raw(&self, pkt: &[u8]) -> Result<(), String> {
+        self.send(pkt)
+    }
+
+    fn recv_batch(&self, buf: &mut [u8]) -> Result<Vec<Vec<u8>>, String> {
+        WinDivertSocket::recv_batch(self, buf)
+    }
+
+    fn close(&self) {
+        WinDivertSocket::close(self);
+    }
+}
+
+/// Returns a `WinDivertSocket`-backed `FakeTcpDialer` ONLY when running as the elevated
+/// `YamabikoService` with verified user-installed `WinDivert.dll` + `WinDivert64.sys` alongside
+/// `yamabiko-daemon.exe`. Returns `None` on non-Windows, user mode, or when WinDivert is absent.
+pub fn make_windivert_dialer(
+    is_service: bool,
+    expected_dll_sha256: Option<String>,
+) -> Option<FakeTcpDialer> {
+    match probe_windivert_availability(is_service, expected_dll_sha256.as_deref()) {
+        FakeTcpAvailability::Available { .. } => {
+            let opener: RawFakeTcpOpener =
+                Arc::new(move |_local_ip, local_port, remote_ip, remote_port| {
+                    let sock = WinDivertSocket::open(
+                        local_port,
+                        Some((remote_ip, remote_port)),
+                        expected_dll_sha256.as_deref(),
+                    )?;
+                    Ok(Arc::new(sock) as Arc<dyn RawFakeTcpSocket>)
+                });
+            Some(FakeTcpTransport::make_dialer(opener))
+        }
+        FakeTcpAvailability::Unavailable { .. } => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -607,6 +655,7 @@ mod tests {
         );
 
         // Batch packet splitting across concatenated IPv4 + IPv6 packets.
+        assert_eq!(WINDIVERT_BATCH_MAX, 255);
         let mut p4 = vec![0u8; 40];
         p4[0] = 0x45;
         p4[2..4].copy_from_slice(&40u16.to_be_bytes());
@@ -649,6 +698,11 @@ mod tests {
             std::os::unix::fs::symlink(&sys, &dll).unwrap();
             assert!(verify_windivert_files(&tmp, None).is_err());
         }
+
+        // Non-service / non-Windows must never return a WinDivert dialer (triggers graceful fallback).
+        assert!(make_windivert_dialer(false, None).is_none());
+        #[cfg(not(windows))]
+        assert!(make_windivert_dialer(true, None).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1336,7 +1336,7 @@ public final class TsubasaLink: @unchecked Sendable {
 
     // MARK: - Decoding (Wire v2)
 
-    private func expand(_ f: inout ParsedFrame) -> Bool {
+    private func expand(_ f: inout ParsedFrame, newestGen: UInt32? = nil) -> Bool {
         guard f.isShort else { return true }
         func near(_ at: UInt32, _ last: UInt32, bits: Int) -> UInt32 {
             let shift = 32 - bits
@@ -1353,7 +1353,7 @@ public final class TsubasaLink: @unchecked Sendable {
             let cur = counterLock.withLock { UInt32(truncatingIfNeeded: $0.peerSent) }
             f.seq = near(cur, f.seq, bits: 24)
         case .fecData, .fecRepair:
-            let newest = decodeLock.withLock { $0.dec?.newestGen().0 ?? 0 }
+            let newest = newestGen ?? decodeLock.withLock { $0.dec?.newestGen().0 ?? 0 }
             f.fecGen = near(newest, f.fecGen, bits: 16)
             f.fecSeed = FECEncoder.repairSeed(gen: f.fecGen, r: Int(f.fecIdx))
         default:
@@ -1559,7 +1559,11 @@ public final class TsubasaLink: @unchecked Sendable {
     }
 
     private func routeInnerLocked(_ inner: Data, dst: inout DecodeState) -> [LinkEvent] {
-        guard var f = try? FrameCodec.parse(inner), expand(&f) else { return [] }
+        guard var f = try? FrameCodec.parse(inner) else { return [] }
+        // Only .data and .frag are valid inside FEC; reject nested FEC/control frames so
+        // expand() can never re-enter decodeLock on a crafted payload.
+        guard f.type == .data || f.type == .frag else { return [] }
+        guard expand(&f, newestGen: dst.dec?.newestGen().0 ?? 0) else { return [] }
         return routeDataLocked(f, dst: &dst)
     }
 

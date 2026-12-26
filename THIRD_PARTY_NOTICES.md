@@ -21,7 +21,7 @@ applicable licenses and required notices.
   Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
   ```
 - **Scope in this repository**:
-  - Vendored Go server & protocol reference under `third_party/tsubasa/` (synced to `v312.25`, commit `e70cc8cae3f5331a33a66655921a1a15265d5053`, version string `312.25-yamabiko`).
+  - Vendored Go server & protocol reference under `third_party/tsubasa/` (synced to `v312.25` + upstream `main` commit `0fcb1e03fa8871aedeba6797a397129bd3f711ff` (`0fcb1e0`), version string `312.25-yamabiko`).
   - Derivative native protocol ports in `packages/TsubasaCore/` (Swift + C99 constant-time FIPS 202/203 ML-KEM-768 & ARM64 NEON GF(256) SIMD), `android/tsubasa-core/` (pure Kotlin/JVM, including ML-KEM-768, Chrome 158 mimicry, `Cap312`, and `CapBack`), and `windows/crates/tsubasa-core/` (pure Rust, including ML-KEM-768, Chrome 158 mimicry, `Cap312`, `CapBack`, and portable Fake-TCP core) — zero new external third-party dependencies.
   - Full license text is located in [LICENSE](LICENSE) and `third_party/tsubasa/LICENSE`.
 - **Local modifications in `third_party/tsubasa/`** (on top of upstream `AFK-in-RL/tsubasa` `v312.25`):

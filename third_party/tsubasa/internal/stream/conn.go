@@ -1884,7 +1884,8 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	// else goes; it does not go alone before then.
 	hasAck, ackRides := false, !c.ackNow
 	if (c.ackNow || (!c.ackDue.IsZero() || c.strange) && withData) && !c.arr.topAt.IsZero() && !c.behind {
-		ack := c.appendReport(nil, now)
+		var report [256]byte
+		ack := c.appendReport(report[:0], now)
 		if n := before(len(ack)); (rep != nil && n+repairHeader+len(sym) > maxPacket-memberRoom) || (need > 0 && n+need > room) {
 			if c.ackNow {
 				// No room for both: the report goes first, alone, and the
@@ -1980,6 +1981,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		}
 		r.st, r.repair = rep, true
 		rep.reps = append(rep.reps, r)
+		rep.rBytes += r.size
 		rep.poke = max(rep.poke-1, 0)
 		rep.repFly++
 		c.repairsSent++

@@ -12,13 +12,14 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+use tsubasa_core::node::parse_also_endpoints;
 use tsubasa_core::transport::udp_multipath::UDPMultiPath;
 use tsubasa_core::{
     decode_hex, derive_psk_hex, ObfsMode, Obfuscator, ServerEndpoint, SplitRules,
     TelemetrySnapshot, TsubasaEngine, TunnelConfig, WireShaper, PSK_SIZE,
 };
 
-pub const DAEMON_VERSION: &str = "3.3.0-rust";
+pub const DAEMON_VERSION: &str = "3.3.1-rust";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -224,6 +225,12 @@ pub fn validate_connect_request(req: &DaemonConnectRequest) -> Result<(), String
     if !look.is_empty() && req.tunnel.effective_look_name().is_empty() {
         return Err(format!("浏览器拟态模式 look={look} 需要配置伪装域名 (look_name / sni)"));
     }
+    if !req.tunnel.also.trim().is_empty() {
+        let extra_eps = parse_also_endpoints(&req.tunnel.also, ep.port)?;
+        if extra_eps.len() > 16 {
+            return Err(format!("备用地址数量过多（最多 16 个）: {}", extra_eps.len()));
+        }
+    }
     Ok(())
 }
 
@@ -257,6 +264,12 @@ struct DaemonRulesRequest {
     version: String,
     #[serde(rename = "packedBase64")]
     packed_base64: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonHttp3Request {
+    #[serde(alias = "allowHTTP3")]
+    allow_http3: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -401,6 +414,10 @@ impl DaemonController {
                 "faketcp-win{port_note}: {}",
                 probe.status_message()
             ));
+            let dialer = crate::faketcp_win::make_windivert_dialer(self.is_service, None);
+            self.engine.set_faketcp_dialer(dialer);
+        } else {
+            self.engine.set_faketcp_dialer(None);
         }
         let rule_mode = req.tunnel.is_rule_mode();
         let want_tun = req.mode.eq_ignore_ascii_case("tun");
@@ -408,11 +425,17 @@ impl DaemonController {
         let http_port = if req.http_port > 0 { req.http_port } else { 1081 };
 
         if want_tun {
+            let also_hosts: Vec<String> = parse_also_endpoints(&req.tunnel.also, ep.port)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|sa| sa.ip().to_string())
+                .collect();
             // TUN mode: WinTun + iphlpapi routes + Smart-DNS interceptor
             let tun = WindowsTunDevice::start(
                 &req.tunnel.tun_addr,
                 req.tunnel.tun_mtu,
                 &ep.host,
+                &also_hosts,
                 &req.tunnel.dns,
                 rule_mode,
                 req.tunnel.allow_http3,
@@ -628,6 +651,25 @@ impl DaemonController {
             if rule_mode { "rule" } else { "global" }
         ));
         Ok(())
+    }
+
+    pub async fn set_allow_http3(&self, allow: bool) -> bool {
+        let _guard = self.op_lock.lock().await;
+        let tun_dev = {
+            let mut st = self.state.lock();
+            if let Some(ref mut t) = st.active_tunnel {
+                t.allow_http3 = allow;
+            }
+            st.tun_dev.clone()
+        };
+        if let Some(tun) = tun_dev {
+            tun.set_allow_http3(allow);
+        }
+        self.engine.log(format!(
+            "http3 policy updated live -> {}",
+            if allow { "allow" } else { "refuse (TCP stream preferred)" }
+        ));
+        allow
     }
 
     pub async fn apply_rules(&self, version: String, packed_base64: String) -> Result<(String, usize), String> {
@@ -1179,6 +1221,28 @@ async fn handle_http_conn(
                 .await
             }
         },
+        ("POST", "/http3") => match serde_json::from_slice::<DaemonHttp3Request>(body) {
+            Ok(req) => {
+                let allow = ctrl.set_allow_http3(req.allow_http3).await;
+                write_json(
+                    &mut stream,
+                    200,
+                    &serde_json::json!({ "ok": true, "allow_http3": allow }),
+                )
+                .await;
+            }
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
         ("POST", "/nodes/check") => match serde_json::from_slice::<DaemonNodeCheckRequest>(body) {
             Ok(req) => {
                 let results = ctrl.check_nodes(req.nodes).await;
@@ -1458,6 +1522,10 @@ mod tests {
                 "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "transport": "kcp" },
                 "mode": "proxy", "socks_port": 1080, "http_port": 1081
             }),
+            serde_json::json!({
+                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "also": "not-an-ip;whoami" },
+                "mode": "proxy", "socks_port": 1080, "http_port": 1081
+            }),
         ];
         for p in bad_payloads {
             let body = serde_json::to_string(&p).unwrap();
@@ -1519,6 +1587,16 @@ mod tests {
         assert!(r_check.starts_with("HTTP/1.1 200"), "got: {r_check}");
         assert!(r_check.contains("\"n-tcp\"") && r_check.contains("\"unchecked\""));
         assert!(r_check.contains("\"n-fake-look\""));
+
+        // 12. POST /http3 toggles live HTTP/3 policy cleanly with valid auth
+        let h3_body = r#"{"allow_http3":true}"#;
+        let req_h3 = format!(
+            "POST /http3 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{h3_body}",
+            h3_body.len()
+        );
+        let r_h3 = raw_http(port, &req_h3).await;
+        assert!(r_h3.starts_with("HTTP/1.1 200"), "got: {r_h3}");
+        assert!(r_h3.contains("\"allow_http3\":true"));
 
         stop.notify_waiters();
         let _ = srv.await;

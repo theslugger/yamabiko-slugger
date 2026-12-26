@@ -19,7 +19,7 @@ public final class TLSSegClient {
     public static func start(
         psk: Data,
         serverName: String,
-        caps: UInt64 = TsubasaCrypto.allCapabilities,
+        caps: UInt64 = TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capBack,
         pathJoin: PathJoin? = nil
     ) throws -> (client: TLSSegClient, segments: [Data]) {
         let hi = try HybridInitiator(psk: psk, caps: caps, pathJoin: pathJoin)

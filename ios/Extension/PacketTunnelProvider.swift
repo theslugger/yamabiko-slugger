@@ -75,7 +75,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             self.stoppingLock.withLock { $0 = false }
 
-            self.tunnelQueue.async {
+            self.tunnelQueue.async { [weak self] in
+                guard let self else {
+                    completionHandler(NSError(domain: "YamabikoTunnel", code: 1004, userInfo: [NSLocalizedDescriptionKey: "隧道已停止"]))
+                    return
+                }
                 do {
                     let prevInt = self.dnsInterceptorLock.withLock { cur -> PacketDNSInterceptor? in
                         let old = cur
@@ -350,8 +354,31 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 excluded.append(NEIPv4Route(destinationAddress: ipv4String(subNet), subnetMask: prefixToSubnetMask(subPrefix)))
             }
         }
-        if isIPv4Literal(serverHost) {
-            excluded.append(NEIPv4Route(destinationAddress: serverHost, subnetMask: "255.255.255.255"))
+        var excludedV4Hosts = Set<String>()
+        var excludedV6Hosts = Set<String>()
+        let primaryPort = ServerEndpoint.parse(config.server)?.port ?? 15300
+        var endpointHosts: [String] = [serverHost]
+        for extra in config.also {
+            if let ep = ServerEndpoint.parseWithDefaultPort(extra, defaultPort: primaryPort) {
+                endpointHosts.append(ep.host)
+            }
+        }
+        for host in endpointHosts {
+            if isIPv4Literal(host) {
+                if excludedV4Hosts.insert(host).inserted {
+                    excluded.append(NEIPv4Route(destinationAddress: host, subnetMask: "255.255.255.255"))
+                }
+            } else if isIPv6Literal(host) {
+                excludedV6Hosts.insert(host)
+            } else {
+                let (v4s, v6s) = resolveEndpointLiterals(host)
+                for ip4 in v4s where excludedV4Hosts.insert(ip4).inserted {
+                    excluded.append(NEIPv4Route(destinationAddress: ip4, subnetMask: "255.255.255.255"))
+                }
+                for ip6 in v6s {
+                    excludedV6Hosts.insert(ip6)
+                }
+            }
         }
         if config.isRuleMode {
             // Zero-false-positive <= /18 prefix subset (~1,106 routes, 98.2% coverage) stays well within
@@ -370,11 +397,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         // never leak or stall Happy Eyeballs — matching Shadowrocket/Surge IPv4-tunnel behavior.
         let ipv6 = NEIPv6Settings(addresses: ["fd00:10:9::2"], networkPrefixLengths: [64])
         ipv6.includedRoutes = [NEIPv6Route.default()]
-        ipv6.excludedRoutes = [
+        var excludedV6: [NEIPv6Route] = [
             NEIPv6Route(destinationAddress: "::1", networkPrefixLength: 128),
             NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: 10),
             NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: 7),
         ]
+        for ip6 in excludedV6Hosts.sorted() {
+            excludedV6.append(NEIPv6Route(destinationAddress: ip6, networkPrefixLength: 128))
+        }
+        ipv6.excludedRoutes = excludedV6
         settings.ipv6Settings = ipv6
 
         let activeDNS = config.isRuleMode
@@ -406,6 +437,44 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func isIPv4Literal(_ s: String) -> Bool {
         var addr = in_addr()
         return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
+    }
+
+    private func isIPv6Literal(_ s: String) -> Bool {
+        var addr = in6_addr()
+        return s.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
+    }
+
+    private func resolveEndpointLiterals(_ host: String) -> ([String], [String]) {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_DGRAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return ([], []) }
+        defer { freeaddrinfo(res) }
+        var v4s: [String] = []
+        var v6s: [String] = []
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let node = cur {
+            if node.pointee.ai_family == AF_INET, let sa = node.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                    var ip = sin.pointee.sin_addr
+                    if inet_ntop(AF_INET, &ip, &buf, socklen_t(buf.count)) != nil {
+                        v4s.append(String(cString: buf))
+                    }
+                }
+            } else if node.pointee.ai_family == AF_INET6, let sa = node.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
+                    var ip = sin6.pointee.sin6_addr
+                    if inet_ntop(AF_INET6, &ip, &buf, socklen_t(buf.count)) != nil {
+                        v6s.append(String(cString: buf))
+                    }
+                }
+            }
+            cur = node.pointee.ai_next
+        }
+        return (v4s, v6s)
     }
 
     private func ipv4HostOrder(_ s: String) -> UInt32? {

@@ -29,15 +29,18 @@ type Repair struct {
 	Coded []byte
 }
 
-// Rebuild returns the sources of a Block missing from have (nil where
-// missing), by index, from repairs of it of e bytes, or nil while those do
-// not determine them. It keeps no reference to have or the repairs.
-func Rebuild(have [][]byte, repairs []Repair, e int) map[int][]byte {
-	rows := make([]repairRow, len(repairs))
-	for i, r := range repairs {
-		rows[i] = repairRow{seed: r.Seed, coded: r.Coded, mixed: true}
-	}
-	return rebuild(have, rows, e)
+// Rebuild reconstructs the sources of a Block missing from have (nil where
+// missing), from repairs of it of e bytes, calling emit(idx, sym) in
+// ascending index order once all missing sources are recovered and returning
+// true. If the repairs do not determine the missing sources, emit is not
+// called and Rebuild returns false.
+//
+// sym aliases pooled memory valid only for the duration of emit; callers that
+// keep it must copy. Rebuild keeps no reference to have or repairs.
+func Rebuild(have [][]byte, repairs []Repair, e int, emit func(idx int, sym []byte)) bool {
+	return rebuild(have, len(repairs), func(i int) (uint32, []byte, bool) {
+		return repairs[i].Seed, repairs[i].Coded, true
+	}, e, emit)
 }
 
 // padded lays sources out as symbols of e bytes, in one allocation of its

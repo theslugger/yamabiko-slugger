@@ -164,5 +164,33 @@ class SecurityHardeningTest {
         assertTrue(reExported.contains("also="), "shareURI must preserve also=")
         val reParsed = NodeConfig.parseImport(reExported)
         assertEquals(parsedAlso.also, reParsed.also)
+
+        // 5. hop=off & obfs=off preservation across shareURI round-trip; obfs=none keeps random-stream obfs
+        val noHopNode = NodeConfig.parseImport("tsubasa://pw@203.0.113.10:15300?obfs=off&hop=off#Direct")
+        assertFalse(noHopNode.obfsEnabled, "obfs=off must disable obfs")
+        assertEquals("", noHopNode.portHop, "hop=off must clear portHop")
+        val noHopExport = noHopNode.shareURI
+        assertTrue(noHopExport.contains("hop=off"), "shareURI must emit hop=off when portHop is empty: $noHopExport")
+        assertTrue(noHopExport.contains("obfs=off"), "shareURI must emit obfs=off when bare UDP: $noHopExport")
+        val noHopReimported = NodeConfig.parseImport(noHopExport)
+        assertEquals("", noHopReimported.portHop, "Re-importing hop=off shareURI must not restore default 15000-15999")
+        assertFalse(noHopReimported.obfsEnabled, "Re-importing obfs=off shareURI must keep obfs disabled")
+        val plainObfsNode = NodeConfig.parseImport("tsubasa://pw@203.0.113.10:15300?obfs=none")
+        assertTrue(plainObfsNode.obfsEnabled, "obfs=none selects ObfsMode.PLAIN random stream, not disabled")
+        assertEquals("none", plainObfsNode.obfsPrefix)
+        assertEquals("随机流", plainObfsNode.obfsDisplayName)
+        assertEquals("无混淆 (直连)", noHopNode.obfsDisplayName)
+        assertEquals("无混淆", noHopNode.obfsShortName)
+
+        // 6. IPv6 server URI round-trip
+        val ipv6Node = NodeConfig.parseImport("tsubasa://pw@[2001:db8::2]:15300?obfs=off&hop=off#V6")
+        assertEquals("[2001:db8::2]:15300", ipv6Node.server)
+        val ipv6Export = ipv6Node.shareURI
+        assertTrue(ipv6Export.contains("@[2001:db8::2]:15300?"), "IPv6 shareURI must bracket host: $ipv6Export")
+        val ipv6Round = NodeConfig.parseImport(ipv6Export)
+        assertEquals("[2001:db8::2]:15300", ipv6Round.server)
+        assertEquals("pw", ipv6Round.password)
+        assertFalse(ipv6Round.obfsEnabled)
+        assertEquals("", ipv6Round.portHop)
     }
 }

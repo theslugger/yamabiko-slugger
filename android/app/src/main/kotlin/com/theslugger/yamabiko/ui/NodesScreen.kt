@@ -401,7 +401,12 @@ private fun NodeEditorDialog(
     var showPassword by remember { mutableStateOf(false) }
     var transport by remember { mutableStateOf(initial.transport.ifEmpty { "auto" }) }
     var look by remember { mutableStateOf(initial.look.trim().lowercase()) }
-    var obfs by remember { mutableStateOf(initial.obfsPrefix.ifEmpty { "quic" }) }
+    var obfs by remember {
+        mutableStateOf(
+            if (!initial.obfsEnabled && initial.look.isBlank()) "off"
+            else initial.obfsPrefix.ifEmpty { "quic" }.lowercase()
+        )
+    }
     var pqEnabled by remember { mutableStateOf(initial.pqEnabled) }
     var portHop by remember { mutableStateOf(initial.portHop) }
     var paths by remember { mutableStateOf(initial.paths.toString()) }
@@ -489,8 +494,12 @@ private fun NodeEditorDialog(
                         onClick = { look = "tls"; pqEnabled = true; err = null },
                         label = { Text("TLS 浏览器拟态 (Chrome)") }
                     )
-                    for (o in listOf("quic", "dtls", "tls", "none")) {
-                        val label = if (o == "none") "随机流" else "${o.uppercase()} 伪装"
+                    for (o in listOf("quic", "dtls", "tls", "none", "off")) {
+                        val label = when (o) {
+                            "none" -> "随机流"
+                            "off" -> "无混淆"
+                            else -> "${o.uppercase()} 伪装"
+                        }
                         FilterChip(
                             selected = !isMimic && obfs == o,
                             onClick = { look = ""; obfs = o; err = null },
@@ -580,8 +589,8 @@ private fun NodeEditorDialog(
                         server = trimmedServer,
                         password = password,
                         transport = transport,
-                        obfsEnabled = !isMimic && obfs != "none",
-                        obfsPrefix = obfs,
+                        obfsEnabled = !isMimic && obfs != "off",
+                        obfsPrefix = if (isMimic || obfs == "off") "" else obfs,
                         look = look,
                         lookName = if (isMimic) trimmedCover else "",
                         pqEnabled = if (isMimic) true else pqEnabled,

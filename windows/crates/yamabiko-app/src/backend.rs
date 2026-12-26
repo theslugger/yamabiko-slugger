@@ -38,17 +38,12 @@ fn pick_available_local_port(preferred: u16, fallbacks: &[u16]) -> Option<u16> {
         .map(|a| a.port())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WinRoutingMode {
+    #[default]
     Proxy,
     Tun,
-}
-
-impl Default for WinRoutingMode {
-    fn default() -> Self {
-        Self::Proxy
-    }
 }
 
 impl WinRoutingMode {
@@ -448,18 +443,36 @@ impl Backend {
         self.save_config();
     }
 
-    pub fn set_allow_http3(&self, allow: bool) {
-        let was_connected = {
+    pub fn set_allow_http3(self: &Arc<Self>, allow: bool) {
+        let (was_connected_tun, port) = {
             let mut st = self.state.lock();
             st.config.allow_http3 = allow;
-            st.is_connected && st.prefs.routing_mode == WinRoutingMode::Tun
+            (
+                st.is_connected && st.prefs.routing_mode == WinRoutingMode::Tun,
+                st.active_daemon_port,
+            )
         };
         self.save_config();
-        if was_connected {
-            self.show_toast(if allow {
-                "已允许 HTTP/3（重新连接 TUN 后生效）"
-            } else {
-                "已引导 HTTP/3 回落至可靠流（重新连接 TUN 后生效）"
+        if was_connected_tun {
+            let me = Arc::clone(self);
+            self.rt.spawn(async move {
+                let body = serde_json::json!({ "allow_http3": allow });
+                match me.authed_post(port, "/http3").json(&body).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        me.show_toast(if allow {
+                            "已实时允许 HTTP/3 (QUIC) 直通"
+                        } else {
+                            "已实时引导 HTTP/3 回落至可靠流"
+                        });
+                    }
+                    _ => {
+                        me.show_toast(if allow {
+                            "已保存允许 HTTP/3（重新连接 TUN 后生效）"
+                        } else {
+                            "已保存 HTTP/3 回落引导（重新连接 TUN 后生效）"
+                        });
+                    }
+                }
             });
         } else {
             self.show_toast(if allow {

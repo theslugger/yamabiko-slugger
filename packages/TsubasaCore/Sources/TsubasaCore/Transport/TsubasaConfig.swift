@@ -199,14 +199,42 @@ public struct ServerEndpoint: Equatable, Sendable {
             guard let closeIdx = s.firstIndex(of: "]") else { return nil }
             let host = String(s[s.index(after: s.startIndex)..<closeIdx])
             let rest = s[s.index(after: closeIdx)...]
-            guard rest.hasPrefix(":"), let port = UInt16(rest.dropFirst()), port > 0 else { return nil }
+            guard !host.isEmpty, rest.hasPrefix(":"), let port = UInt16(rest.dropFirst()), port > 0 else { return nil }
             return ServerEndpoint(host: host, port: port)
         }
         guard let colon = s.lastIndex(of: ":") else { return nil }
         let host = String(s[..<colon])
         let portStr = String(s[s.index(after: colon)...])
-        guard !host.isEmpty, let port = UInt16(portStr), port > 0 else { return nil }
+        // Reject unbracketed IPv6 literals (multiple colons) so "2001:db8::2" isn't split into ("2001:db8:", 2).
+        guard !host.isEmpty, !host.contains(":"), let port = UInt16(portStr), port > 0 else { return nil }
         return ServerEndpoint(host: host, port: port)
+    }
+
+    /// Parses either `host:port`, `[ipv6]:port`, or a portless `host` / `ipv6` / `[ipv6]`
+    /// entry (matching upstream `also=` syntax) using `defaultPort` when no port is given.
+    public static func parseWithDefaultPort(_ raw: String, defaultPort: UInt16) -> ServerEndpoint? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if let ep = parse(s) {
+            return ep
+        }
+        guard defaultPort > 0 else { return nil }
+        if s.hasPrefix("[") {
+            guard s.hasSuffix("]") else { return nil }
+            let host = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !host.isEmpty, !host.contains("["), !host.contains("]") else { return nil }
+            return ServerEndpoint(host: host, port: defaultPort)
+        }
+        if s.contains("[") || s.contains("]") {
+            return nil
+        }
+        // Single colon without a valid port (e.g. "1.2.3.4:99999" or "host:0") is malformed;
+        // bare IPv6 literals always contain >= 2 colons.
+        let colonCount = s.reduce(0) { $0 + ($1 == ":" ? 1 : 0) }
+        if colonCount == 1 {
+            return nil
+        }
+        return ServerEndpoint(host: s, port: defaultPort)
     }
 }
 

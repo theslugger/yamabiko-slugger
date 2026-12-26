@@ -56,10 +56,10 @@ public enum TsubasaCrypto {
     public static let capDatagram: UInt64 = 1 << 4
     public static let capCarry: UInt64 = 1 << 5
     public static let capHops: UInt64 = 1 << 6
-    public static let cap310: UInt64 = 1 << 7
+    public static let cap310: UInt64 = (1 << 7) | (1 << 8)
     public static let capBack: UInt64 = 1 << 12
     public static let cap312: UInt64 = 1 << 15
-    public static let allCapabilities: UInt64 = capPQ | capStream | capDatagram | cap310 | cap312
+    public static let allCapabilities: UInt64 = capPQ | capStream | capDatagram | cap310 | capBack | cap312
 
     static let pubSize = 32
     static let nonceSize = 12

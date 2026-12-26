@@ -95,6 +95,17 @@ impl AutoWire {
         self.phase
     }
 
+    /// Marks the state machine as having started directly on Fake-TCP because initial UDP was
+    /// unreachable (`relay/undertcp.go:63`).
+    pub fn mark_started_on_faketcp_dead_udp(&mut self) {
+        self.fake = true;
+        self.dead = true;
+        self.phase = AutoPhase::Steady;
+        self.past.clear();
+        self.tried.clear();
+        self.counted = false;
+    }
+
     /// Notes that nothing crossed for `d` and no step was taken (`autoWire.pause`).
     pub fn pause(&mut self, d: Duration) {
         let n = (d.as_nanos() / AUTO_EVERY.as_nanos().max(1)) as usize;

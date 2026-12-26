@@ -1,5 +1,5 @@
-/// Automatic Windows per-user system proxy management (HKCU Internet Settings + WinINet broadcast).
-/// Zero UAC needed; automatically restores clean direct mode on disconnect, TUN switch, or crash recovery.
+//! Automatic Windows per-user system proxy management (HKCU Internet Settings + WinINet broadcast).
+//! Zero UAC needed; automatically restores clean direct mode on disconnect, TUN switch, or crash recovery.
 
 #[cfg(windows)]
 mod imp {
@@ -14,6 +14,7 @@ mod imp {
     };
 
     const SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    #[allow(dead_code)]
     const BYPASS_LIST: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
 
     fn wide(s: &str) -> Vec<u16> {
@@ -42,6 +43,7 @@ mod imp {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn set_reg_sz(hkey: HKEY, name: &str, value: &str) -> Result<(), String> {
         let wname = wide(name);
         let wval = wide(value);
@@ -54,6 +56,7 @@ mod imp {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn enable(http_port: u16) -> Result<(), String> {
         let wsub = wide(SUBKEY);
         let mut hkey = HKEY::default();

@@ -2,7 +2,7 @@
 
 use crate::crypto::{
     packet_path, PathJoin, TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312,
-    CAP_BACK, CAP_DATAGRAM, CAP_HOPS, CAP_PQ, CAP_STREAM,
+    CAP_BACK, CAP_DATAGRAM, CAP_PQ, CAP_STREAM,
 };
 use crate::link::{pq_wait, LinkEvent, TsubasaLink, PQ_TIMEOUT};
 use crate::mimic::{
@@ -257,7 +257,6 @@ impl UDPMultiPath {
         let caps = (if enable_pq { CAP_PQ } else { 0 })
             | CAP_STREAM
             | CAP_DATAGRAM
-            | CAP_HOPS
             | CAP_310
             | (if allow_cap312 { CAP_312 } else { 0 });
         let deadline = Instant::now() + within;
@@ -356,7 +355,6 @@ impl UDPMultiPath {
         let caps = CAP_PQ
             | CAP_STREAM
             | CAP_DATAGRAM
-            | CAP_HOPS
             | CAP_310
             | (if allow_cap312 { CAP_312 } else { 0 })
             | (if allow_cap_back { CAP_BACK } else { 0 });
@@ -736,7 +734,6 @@ impl UDPMultiPath {
         let caps = CAP_PQ
             | CAP_STREAM
             | CAP_DATAGRAM
-            | CAP_HOPS
             | CAP_310
             | (if self.cap_312 { CAP_312 } else { 0 })
             | CAP_BACK;

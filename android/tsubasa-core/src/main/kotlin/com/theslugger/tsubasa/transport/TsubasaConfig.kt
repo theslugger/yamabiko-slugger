@@ -63,7 +63,7 @@ data class ServerEndpoint(val host: String, val port: Int) {
             if (s.isEmpty()) return null
             if (s.startsWith("[")) {
                 val close = s.indexOf(']')
-                if (close < 0) return null
+                if (close <= 1) return null
                 val host = s.substring(1, close)
                 val rest = s.substring(close + 1)
                 if (!rest.startsWith(":")) return null
@@ -73,6 +73,8 @@ data class ServerEndpoint(val host: String, val port: Int) {
             val colon = s.lastIndexOf(':')
             if (colon <= 0) return null
             val host = s.substring(0, colon)
+            // Reject unbracketed IPv6 literals (multiple colons) so "2001:db8::2" isn't split into ("2001:db8:", 2).
+            if (host.contains(':')) return null
             val port = s.substring(colon + 1).toIntOrNull() ?: return null
             return if (host.isNotEmpty() && port in 1..65535) ServerEndpoint(host, port) else null
         }
@@ -83,10 +85,16 @@ data class ServerEndpoint(val host: String, val port: Int) {
             if (s.isEmpty()) return null
             parse(s)?.let { return it }
             if (defaultPort !in 1..65535) return null
-            if (s.startsWith("[") && s.endsWith("]")) {
+            if (s.startsWith("[")) {
+                if (!s.endsWith("]")) return null
                 val host = s.substring(1, s.length - 1).trim()
-                return if (host.isNotEmpty()) ServerEndpoint(host, defaultPort) else null
+                return if (host.isNotEmpty() && !host.contains('[') && !host.contains(']')) {
+                    ServerEndpoint(host, defaultPort)
+                } else {
+                    null
+                }
             }
+            if (s.contains('[') || s.contains(']')) return null
             // Bare IPv6 address (contains multiple colons) or bare IPv4/hostname (no colon)
             val colonCount = s.count { it == ':' }
             if (colonCount == 0 || colonCount >= 2) {

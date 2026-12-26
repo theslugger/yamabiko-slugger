@@ -165,8 +165,9 @@ internal class TCPTLSStream private constructor(
                 raw.soTimeout = connectTimeoutMs
 
                 val hsStart = System.nanoTime()
+                val mimicStreamCaps = TsubasaCrypto.CAP_PQ or TsubasaCrypto.CAP_310 or TsubasaCrypto.CAP_312
                 val res = try {
-                    MimicTLSClient.handshake(raw, psk, serverName)
+                    MimicTLSClient.handshake(raw, psk, serverName, caps = mimicStreamCaps)
                 } catch (u: TsubasaCryptoException.UnsupportedVersion) {
                     throw TsubasaEngineException(
                         "协议版本不兼容：服务端支持 v${u.peerMin}..v${u.peerMax}，客户端需要 Wire v2（请同步更新服务端或客户端）",

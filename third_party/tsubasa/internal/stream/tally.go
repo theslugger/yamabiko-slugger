@@ -108,6 +108,10 @@ func readTally(r *reader) *tally {
 		return nil
 	}
 	t.settled, t.next, t.more = t.largest+1-settled, t.largest+1-next, n&1 != 0
+	// Each stripe takes at least two bytes: a gap and a count.
+	if count := int(n >> 1); count != 0 && count <= len(r.b)/2 {
+		t.stripes = make([]heldStripe, 0, count)
+	}
 	prev := t.largest
 	for i := uint64(0); i < n>>1; i++ {
 		gap := r.uv()

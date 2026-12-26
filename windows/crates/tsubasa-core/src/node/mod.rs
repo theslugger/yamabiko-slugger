@@ -6,17 +6,12 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RoutingPolicy {
+    #[default]
     Rule,
     Global,
-}
-
-impl Default for RoutingPolicy {
-    fn default() -> Self {
-        Self::Rule
-    }
 }
 
 impl RoutingPolicy {
@@ -42,18 +37,13 @@ impl RoutingPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AppearancePreference {
+    #[default]
     System,
     Light,
     Dark,
-}
-
-impl Default for AppearancePreference {
-    fn default() -> Self {
-        Self::System
-    }
 }
 
 impl AppearancePreference {
@@ -290,6 +280,9 @@ impl NodeConfig {
             "tls" => return "TLS 浏览器拟态 (Chrome)",
             _ => {}
         }
+        if !self.obfs_enabled {
+            return "无混淆 (直连)";
+        }
         match self.obfs_prefix.to_ascii_lowercase().as_str() {
             "quic" => "QUIC 伪装",
             "dtls" => "DTLS 伪装",
@@ -317,6 +310,8 @@ impl NodeConfig {
                 self.obfs_prefix.as_str()
             };
             q.push(format!("obfs={}", p.to_ascii_lowercase()));
+        } else {
+            q.push("obfs=off".into());
         }
         let tr = self.transport.trim().to_ascii_lowercase();
         if matches!(tr.as_str(), "tcp" | "udp" | "faketcp" | "faketcp-auto") {
@@ -328,6 +323,8 @@ impl NodeConfig {
         let hop = self.port_hop.trim();
         if !hop.is_empty() {
             q.push(format!("hop={hop}"));
+        } else {
+            q.push("hop=off".into());
         }
         let sni = if !look.is_empty() && !self.look_name.trim().is_empty() {
             self.look_name.trim()
@@ -382,6 +379,8 @@ impl NodeConfig {
             let mut explicit_obfs: Option<String> = None;
             let mut explicit_look: Option<String> = None;
             let mut explicit_transport = false;
+            let mut explicit_hop = false;
+            let mut saw_ip_param = false;
             for (k, v) in parsed.query_pairs() {
                 let val = v.trim();
                 match k.to_ascii_lowercase().as_str() {
@@ -400,18 +399,29 @@ impl NodeConfig {
                         explicit_transport = true;
                     }
                     "faketcp" if !val.is_empty() => {
-                        let p = val
-                            .parse::<u16>()
-                            .ok()
-                            .filter(|&p| p > 0)
-                            .ok_or_else(|| format!("无效的 Fake-TCP 端口: {val}"))?;
+                        let p = if let Some(single) = val.parse::<u16>().ok().filter(|&p| p > 0) {
+                            single
+                        } else if let Some((a, b)) = val.split_once('-') {
+                            let lo = a.trim().parse::<u16>().ok().filter(|&p| p > 0);
+                            let hi = b.trim().parse::<u16>().ok().filter(|&p| p > 0);
+                            match (lo, hi) {
+                                (Some(lo), Some(hi)) if lo < hi && (hi - lo) < 64 => lo,
+                                _ => return Err(format!("无效的 Fake-TCP 端口范围: {val}")),
+                            }
+                        } else {
+                            return Err(format!("无效的 Fake-TCP 端口: {val}"));
+                        };
                         n.fake_tcp_port = p;
                     }
                     "sni" if !val.is_empty() => {
                         n.tcp_sni = val.to_string();
                         n.tcp_insecure = false;
                     }
+                    "look_name" | "lookname" if !val.is_empty() => {
+                        n.look_name = val.to_string();
+                    }
                     "hop" => {
+                        explicit_hop = true;
                         if val.eq_ignore_ascii_case("off") || val.eq_ignore_ascii_case("none") {
                             n.port_hop.clear();
                         } else {
@@ -419,6 +429,9 @@ impl NodeConfig {
                         }
                     }
                     "tun" | "ip" if !val.is_empty() => {
+                        if k.eq_ignore_ascii_case("ip") {
+                            saw_ip_param = true;
+                        }
                         n.tun_addr = normalize_imported_tun_addr(val);
                     }
                     "also" if !val.is_empty() => {
@@ -446,22 +459,40 @@ impl NodeConfig {
                     return Err(format!("不支持的浏览器拟态模式: {look}（仅支持 quic / tls）"));
                 }
                 if let Some(ref o) = explicit_obfs {
-                    if o != "none" && o != "plain" {
+                    if o != "none" && o != "plain" && o != "off" && o != "0" && o != "false" {
                         return Err(format!("look={look} 已替代外层混淆，不能与 obfs={o} 同时使用"));
                     }
                 }
-                if n.tcp_sni.trim().is_empty() {
+                let effective_cover = if !n.look_name.trim().is_empty() {
+                    n.look_name.trim().to_string()
+                } else {
+                    n.tcp_sni.trim().to_string()
+                };
+                if effective_cover.is_empty() {
                     return Err(format!("look={look} 需要指定伪装域名 sni=（如 sni=www.cloudflare.com）"));
                 }
                 n.look = look.clone();
-                n.look_name = n.tcp_sni.clone();
+                n.look_name = effective_cover.clone();
+                if n.tcp_sni.trim().is_empty() {
+                    n.tcp_sni = effective_cover;
+                }
                 n.obfs_enabled = false;
                 if look == "tls" && !explicit_transport {
                     n.transport = "tcp".into();
                 }
             } else if let Some(o) = explicit_obfs {
-                n.obfs_enabled = true;
-                n.obfs_prefix = o;
+                if o == "off" || o == "0" || o == "false" {
+                    n.obfs_enabled = false;
+                    n.obfs_prefix.clear();
+                } else {
+                    n.obfs_enabled = true;
+                    n.obfs_prefix = o;
+                }
+            }
+            // Upstream `tsubasa-tun -link` emits `look=` / `ip=` without `hop=`; never inject the
+            // legacy `15000-15999` default hop range when `hop=` was omitted on such links.
+            if !explicit_hop && (!n.look.is_empty() || saw_ip_param) {
+                n.port_hop.clear();
             }
             // Never let `&insecure=1` override strict TLS verification when `sni` is set,
             // regardless of query parameter ordering.
@@ -1001,6 +1032,60 @@ mod tests {
         )
         .expect("parse look=tls + faketcp");
         assert_eq!(n_tls_ftcp.transport, "faketcp");
+
+        // 7. Audit regressions: faketcp=FIRST-LAST range, hop=off + obfs=off lossless share_uri, look_name alias, bare IPv6 ServerEndpoint
+        let n_range = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:15300?faketcp=15400-15463&hop=off&obfs=off#Direct",
+            "",
+        )
+        .expect("parse faketcp range + hop=off + obfs=off");
+        assert_eq!(n_range.fake_tcp_port, 15400);
+        assert!(n_range.port_hop.is_empty());
+        assert!(!n_range.obfs_enabled);
+        let range_uri = n_range.share_uri();
+        assert!(range_uri.contains("hop=off"), "share_uri must preserve hop=off: {range_uri}");
+        assert!(range_uri.contains("obfs=off"), "share_uri must preserve obfs=off: {range_uri}");
+        let range_rt = NodeConfig::parse_import(&range_uri, "").expect("roundtrip hop=off + obfs=off");
+        assert!(range_rt.port_hop.is_empty());
+        assert!(!range_rt.obfs_enabled);
+        assert!(NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:15300?faketcp=15400-15500",
+            ""
+        )
+        .is_err());
+
+        let n_lookname = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?look=quic&look_name=www.cloudflare.com",
+            "",
+        )
+        .expect("parse look_name alias");
+        assert_eq!(n_lookname.look_name, "www.cloudflare.com");
+        assert_eq!(n_lookname.tcp_sni, "www.cloudflare.com");
+
+        assert!(ServerEndpoint::parse("2001:db8::2").is_none());
+        let ep_v6 = ServerEndpoint::parse("[2001:db8::2]:15301").expect("bracketed IPv6");
+        assert_eq!(ep_v6.host, "2001:db8::2");
+        assert_eq!(ep_v6.port, 15301);
+        let ep_v6_def = ServerEndpoint::parse_with_default_port("2001:db8::2", 15300).expect("bare IPv6 default port");
+        assert_eq!(ep_v6_def.host, "2001:db8::2");
+        assert_eq!(ep_v6_def.port, 15300);
+        assert!(ServerEndpoint::parse_with_default_port("198.51.100.2:99999", 15300).is_none());
+        assert_eq!(n_range.obfs_display_name(), "无混淆 (直连)");
+        assert_eq!(n_lookname.port_hop, "", "upstream look= without hop= must not inject 15000-15999");
+        assert_eq!(n_net.port_hop, "", "upstream ip= without hop= must not inject 15000-15999");
+
+        // 8. IPv6 server URI round-trip
+        let n_v6 = NodeConfig::parse_import("tsubasa://pw@[2001:db8::2]:15300?obfs=off&hop=off#V6", "")
+            .expect("parse IPv6 URI");
+        assert_eq!(n_v6.server, "[2001:db8::2]:15300");
+        assert!(!n_v6.obfs_enabled);
+        let v6_uri = n_v6.share_uri();
+        assert!(v6_uri.contains("@[2001:db8::2]:15300?"), "IPv6 share_uri: {v6_uri}");
+        let n_v6_rt = NodeConfig::parse_import(&v6_uri, "").expect("roundtrip IPv6 URI");
+        assert_eq!(n_v6_rt.server, "[2001:db8::2]:15300");
+        assert_eq!(n_v6_rt.password, "pw");
+        assert!(!n_v6_rt.obfs_enabled);
+        assert!(n_v6_rt.port_hop.is_empty());
     }
 
     #[test]

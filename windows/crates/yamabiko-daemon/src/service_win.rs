@@ -1,11 +1,11 @@
-/// Windows Service host (`YamabikoService`) enabling UAC-free TUN mode after one-time installation.
-///
-/// Security invariants:
-/// - `--install-service` stages `yamabiko-daemon.exe` and SHA-256-verified `wintun.dll` into
-///   Admin-only `%ProgramFiles%\Yamabiko\Service\` (never a user-writable directory) and registers
-///   `YamabikoService` via Win32 SCM APIs (`windows-service`) with zero shell interpolation.
-/// - `--uninstall-service` stops and deletes `YamabikoService` via Win32 SCM and cleans up the
-///   staged service files and `%ProgramData%\Yamabiko\control.token`.
+//! Windows Service host (`YamabikoService`) enabling UAC-free TUN mode after one-time installation.
+//!
+//! Security invariants:
+//! - `--install-service` stages `yamabiko-daemon.exe` and SHA-256-verified `wintun.dll` into
+//!   Admin-only `%ProgramFiles%\Yamabiko\Service\` (never a user-writable directory) and registers
+//!   `YamabikoService` via Win32 SCM APIs (`windows-service`) with zero shell interpolation.
+//! - `--uninstall-service` stops and deletes `YamabikoService` via Win32 SCM and cleans up the
+//!   staged service files and `%ProgramData%\Yamabiko\control.token`.
 
 use std::path::{Path, PathBuf};
 
@@ -60,7 +60,7 @@ pub fn resolve_service_dir_from(program_files: Option<&str>) -> Result<PathBuf, 
     {
         return Err(format!("ProgramFiles 路径无效，拒绝安装系统服务: {raw}"));
     }
-    let trimmed = raw.trim_end_matches(|c| c == '\\' || c == '/');
+    let trimmed = raw.trim_end_matches(['\\', '/']);
     let mut dir = PathBuf::from(trimmed);
     dir.push("Yamabiko");
     dir.push("Service");
@@ -168,7 +168,7 @@ mod imp {
         let pf_raw = std::env::var("ProgramFiles")
             .map_err(|_| "环境变量 ProgramFiles 未设置，拒绝安装系统服务".to_string())?;
         let service_dir = resolve_service_dir_from(Some(&pf_raw))?;
-        let pf_base = PathBuf::from(pf_raw.trim().trim_end_matches(|c| c == '\\' || c == '/'));
+        let pf_base = PathBuf::from(pf_raw.trim().trim_end_matches(['\\', '/']));
         let pf_canon = std::fs::canonicalize(&pf_base)
             .map_err(|e| format!("无法规范化 ProgramFiles 路径: {e}"))?;
 

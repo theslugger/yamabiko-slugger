@@ -837,7 +837,9 @@ final class UDPMultiPath: @unchecked Sendable {
     ) throws -> (session: TsubasaSession, fd: Int32, port: UInt16, rttMs: Int) {
         let firstPort = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? basePort
         let firstFD = try UDPSocketSlot.dialRaw(to: baseAddr.withPort(firstPort))
-        let mimicCaps = TsubasaCrypto.allCapabilities | (allowCapBack ? TsubasaCrypto.capBack : 0)
+        let mimicCaps = allowCapBack
+            ? TsubasaCrypto.allCapabilities
+            : (TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capBack)
 
         let (firstHS, firstFlight) = try MimicClientHandshake.start(
             psk: psk,
@@ -975,7 +977,9 @@ final class UDPMultiPath: @unchecked Sendable {
             let hs: MimicClientHandshake
             var done: Bool = false
         }
-        let mimicCaps = TsubasaCrypto.allCapabilities | (allowCapBack ? TsubasaCrypto.capBack : 0)
+        let mimicCaps = allowCapBack
+            ? TsubasaCrypto.allCapabilities
+            : (TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capBack)
         var entries: [Entry] = []
         entries.reserveCapacity(sockets.count)
         for s in sockets {
@@ -1254,7 +1258,7 @@ final class UDPMultiPath: @unchecked Sendable {
         guard let newFD = try? UDPSocketSlot.dialRaw(to: dialAddr) else {
             return nil
         }
-        let caps = TsubasaCrypto.allCapabilities | TsubasaCrypto.capBack
+        let caps = TsubasaCrypto.allCapabilities
         guard let (hs, flight) = try? MimicClientHandshake.start(
             psk: psk,
             serverName: lookName,

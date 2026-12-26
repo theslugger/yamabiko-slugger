@@ -6,7 +6,7 @@
 # Yamabiko / Tsubasa 自建节点一键部署脚本 (v312.25-yamabiko / 原版 312.25 自动拟态 + Cap312/CapBack + 三栈回落)
 #
 # 功能特性:
-#   - 严格基于上游 AFK-in-RL/tsubasa v312.25 正式版（锁定上游 Commit SHA e70cc8c，Wire Protocol v2、Cap312 8B 短包头与多路径流条带、CapBack 浏览器生命周期 0-RTT 恢复、服务端自动识别客户端伪装、Fake-TCP IPv4/IPv6 + TSO/sendmmsg + BE_LIBERAL、VAES/AVX-512 加解密与 4-way FEC、Linux UDP GRO/GSO、自适应内存守护、-control 控制面），零改动协议栈核心，仅叠加移动/非 Root TCP/TLS 回落、限流 HTTP 伪装与 QUIC/DTLS 非 Cap312 兼容层
+#   - 严格基于上游 AFK-in-RL/tsubasa v312.25+ 主线（锁定上游 Commit SHA 0fcb1e0，Wire Protocol v2、Cap312 8B 短包头与多路径流条带、CapBack 浏览器生命周期 0-RTT 恢复、服务端自动识别客户端伪装、Fake-TCP IPv4/IPv6 + TSO/sendmmsg + BE_LIBERAL、VAES/AVX-512 加解密与 4-way FEC 零分配优化、Linux UDP GRO/GSO、自适应内存守护、-control 控制面），零改动协议栈核心，仅叠加移动/非 Root TCP/TLS 回落、限流 HTTP 伪装与 QUIC/DTLS 非 Cap312 兼容层
 #   - 服务端默认自动识别客户端伪装（同端口同时服务纯流、-obfs、-look quic 与 Fake-TCP TLS 客户端），开启 -streams、-multi、-fec、-control
 #   - 自动配置持久化 nftables IPv4/IPv6 双栈 UDP 端口跳跃 (默认 15000-15999 -> :15300)
 #   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key}，0700 目录 + umask 077 无竞态创建)，开箱即用 UDP + TCP/TLS 双栈回落 + 限流 HTTP 伪装；启用 --look quic 时免本地证书直接模拟 --look-site 的 Chrome 158 TLS 1.3 握手
@@ -39,9 +39,9 @@ export PYTHONUTF8=1
 
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
-DEFAULT_TSUBASA_REF="v312.25"
+DEFAULT_TSUBASA_REF="main"
 TSUBASA_REF="${DEFAULT_TSUBASA_REF}"
-TSUBASA_COMMIT="e70cc8cae3f5331a33a66655921a1a15265d5053"
+TSUBASA_COMMIT="0fcb1e03fa8871aedeba6797a397129bd3f711ff"
 BUILD_VERSION="312.25-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
 
@@ -163,8 +163,8 @@ Yamabiko / Tsubasa 自建节点一键部署脚本 (v312.25-yamabiko)
   --name <备注名>          分享链接 #后的节点名称 (默认自动检测地区/主机名)
   --tun-addr <CIDR>        服务端 TUN 网段 (默认: 10.9.0.1/24)
   --wan-if <网卡名>        手动指定公网出口网卡 (默认自动识别默认路由网卡)
-  --ref <tag/branch>       上游 tsubasa 源码版本 (默认: v312.25；自定义时需同时指定 --commit)
-  --commit <40位SHA>       锁定上游 tsubasa Git Commit SHA (默认锁定 v312.25 正式提交 e70cc8c)
+  --ref <tag/branch>       上游 tsubasa 源码版本 (默认: main；自定义时需同时指定 --commit)
+  --commit <40位SHA>       锁定上游 tsubasa Git Commit SHA (默认锁定 v312.25+ 上游提交 0fcb1e0)
   --binary <路径>          直接使用预编译好的 tsubasa-tun 二进制 (跳过 Go 编译；支持原地传入 /usr/local/bin/tsubasa-tun)
 
 运维动作:
@@ -375,14 +375,14 @@ validate_inputs() {
     if [[ "${LOOK}" != "auto" && "${LOOK}" != "none" && "${LOOK}" != "quic" ]]; then
         die "无效拟态模式 (--look 仅支持 auto、none 或 quic): ${LOOK}"
     fi
+    if [[ "${LOOK}" == "quic" && ( -n "${DOMAIN}" || -n "${CERT_PATH}" || -n "${KEY_PATH}" ) ]]; then
+        die "--look quic 模式下不可同时指定 --domain/--cert/--key（TCP 回落直接模拟 --look-site 的 TLS 1.3 证书与握手）"
+    fi
     if [[ "${LOOK}" == "quic" ]]; then
         if [[ -z "${LOOK_SITE}" ]]; then
             LOOK_SITE="www.cloudflare.com:443"
         fi
         validate_look_site "${LOOK_SITE}" || die "无效伪装站点 (--look-site 须为合法域名:端口，如 www.cloudflare.com:443): ${LOOK_SITE}"
-        if [[ -n "${DOMAIN}" || -n "${CERT_PATH}" || -n "${KEY_PATH}" ]]; then
-            die "--look quic 模式下不可同时指定 --domain/--cert/--key（TCP 回落直接模拟 --look-site 的 TLS 1.3 证书与握手）"
-        fi
     elif [[ -n "${LOOK_SITE}" ]]; then
         validate_look_site "${LOOK_SITE}" || die "无效伪装站点 (--look-site 须为合法域名:端口，如 www.cloudflare.com:443): ${LOOK_SITE}"
     fi
@@ -437,6 +437,9 @@ validate_upgrade_inputs() {
     fi
     if [[ "${LOOK}" != "auto" && "${LOOK}" != "none" && "${LOOK}" != "quic" ]]; then
         die "无效拟态模式 (--look 仅支持 auto、none 或 quic): ${LOOK}"
+    fi
+    if [[ "${LOOK}" == "quic" && ( -n "${DOMAIN}" || -n "${CERT_PATH}" || -n "${KEY_PATH}" ) ]]; then
+        die "--look quic 模式下不可同时指定 --domain/--cert/--key（TCP 回落直接模拟 --look-site 的 TLS 1.3 证书与握手）"
     fi
     if [[ -n "${LOOK_SITE}" ]]; then
         validate_look_site "${LOOK_SITE}" || die "无效伪装站点 (--look-site): ${LOOK_SITE}"
@@ -886,12 +889,22 @@ build_or_install_binary() {
     BUILD_TMP_DIR="${WORK_TMP_DIR}/build"
     mkdir -p -m 0700 "${BUILD_TMP_DIR}"
 
-    info "拉取 tsubasa 源码 (${TSUBASA_REF})..."
-    git clone --depth 1 --branch "${TSUBASA_REF}" "${TSUBASA_REPO}" "${BUILD_TMP_DIR}/src"
-
     local actual_commit expected_commit
-    actual_commit="$(git -C "${BUILD_TMP_DIR}/src" rev-parse HEAD 2>/dev/null | tr '[:upper:]' '[:lower:]')"
     expected_commit="$(printf '%s' "${TSUBASA_COMMIT}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "${REF_EXPLICIT}" == "1" ]]; then
+        info "拉取 tsubasa 源码 (${TSUBASA_REF} @ ${expected_commit:0:7})..."
+        git clone --depth 1 --branch "${TSUBASA_REF}" "${TSUBASA_REPO}" "${BUILD_TMP_DIR}/src"
+    else
+        info "拉取 tsubasa 源码 (${TSUBASA_REF} @ ${expected_commit:0:7})..."
+        git init -q "${BUILD_TMP_DIR}/src"
+        git -C "${BUILD_TMP_DIR}/src" remote add origin "${TSUBASA_REPO}"
+        if ! git -C "${BUILD_TMP_DIR}/src" fetch --depth 1 origin "${expected_commit}" 2>/dev/null; then
+            git -C "${BUILD_TMP_DIR}/src" fetch --depth 1 origin "${TSUBASA_REF}"
+        fi
+        git -C "${BUILD_TMP_DIR}/src" checkout -q --detach FETCH_HEAD
+    fi
+
+    actual_commit="$(git -C "${BUILD_TMP_DIR}/src" rev-parse HEAD 2>/dev/null | tr '[:upper:]' '[:lower:]')"
     if [[ ! "${actual_commit}" =~ ^[0-9a-f]{40}$ || "${actual_commit}" != "${expected_commit}" ]]; then
         die "上游仓库 ${TSUBASA_REF} 提交哈希校验失败！期望: ${expected_commit}，实际: ${actual_commit:-unknown}"
     fi
@@ -950,15 +963,16 @@ const maxMsg = 0xFFFF
 
 // Conn turns a stream into a message conn: each WriteMsg emits one
 // length-prefixed message and each ReadMsg returns exactly one. A single reader
-// and a single writer may run concurrently (each path has its own lock); it is
-// not safe to have two concurrent readers or two concurrent writers.
+// and concurrent writers may run safely (reads use rmu, writes use wmu); it is
+// not safe to have two concurrent readers.
 type Conn struct {
-	c    net.Conn
-	max  int
-	rmu  sync.Mutex
-	hdr  [2]byte
-	wmu  sync.Mutex
-	wbuf []byte
+	c            net.Conn
+	max          int
+	rmu          sync.Mutex
+	hdr          [2]byte
+	wmu          sync.Mutex
+	wbuf         []byte
+	writeTimeout time.Duration
 }
 
 // New wraps c. max bounds an acceptable message length (clamped to [1,65535]);
@@ -1004,6 +1018,11 @@ func (s *Conn) WriteMsg(p []byte) error {
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
+	if s.writeTimeout > 0 {
+		if err := s.c.SetWriteDeadline(time.Now().Add(s.writeTimeout)); err != nil {
+			return err
+		}
+	}
 	need := 2 + len(p)
 	if cap(s.wbuf) < need {
 		s.wbuf = make([]byte, need)
@@ -1028,6 +1047,20 @@ func (s *Conn) WriteMsg(p []byte) error {
 
 func (s *Conn) SetReadDeadline(t time.Time) error  { return s.c.SetReadDeadline(t) }
 func (s *Conn) SetWriteDeadline(t time.Time) error { return s.c.SetWriteDeadline(t) }
+
+// SetWriteTimeout configures a per-WriteMsg deadline refreshed atomically under
+// wmu before every write, preventing one writer's deadline from expiring and
+// killing another concurrent writer (such as stream keepalives). A non-positive
+// duration disables it and clears any existing write deadline.
+func (s *Conn) SetWriteTimeout(d time.Duration) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	s.writeTimeout = d
+	if d <= 0 {
+		return s.c.SetWriteDeadline(time.Time{})
+	}
+	return nil
+}
 func (s *Conn) RemoteAddr() net.Addr               { return s.c.RemoteAddr() }
 func (s *Conn) LocalAddr() net.Addr                { return s.c.LocalAddr() }
 func (s *Conn) Close() error                       { return s.c.Close() }
@@ -1801,6 +1834,7 @@ func startStreamPulse(beat time.Duration, client bool, done <-chan struct{}, l *
 			case ws := <-out:
 				for _, w := range ws {
 					if sc.WriteMsg(w) != nil {
+						_ = sc.Close()
 						return
 					}
 				}
@@ -1910,6 +1944,7 @@ func (p *streamPulse) heard(evs []link.Event) {
 		case link.EventKeepalive:
 			if !p.client {
 				p.asked.Store(true)
+				p.tell()
 			}
 		case link.EventAnswer:
 			p.tell()
@@ -2158,6 +2193,9 @@ func (s *StreamServer) letGo(l *link.Link) {
 }
 
 func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKey) {
+	if err := sc.SetWriteTimeout(s.cfg.idle()); err != nil {
+		return
+	}
 	replies := make(chan []byte, 256)
 	done, writerDone := make(chan struct{}), make(chan struct{})
 	pulse := startStreamPulse(s.beat, false, done, l, sc, func() {
@@ -2180,10 +2218,6 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 				wires, err := l.Encode(reply)
 				if err != nil {
 					continue
-				}
-				if err := sc.SetWriteDeadline(time.Now().Add(s.cfg.idle())); err != nil {
-					_ = sc.Close()
-					return
 				}
 				for _, w := range wires {
 					if err := sc.WriteMsg(w); err != nil {
@@ -3308,8 +3342,13 @@ EOF
     systemctl enable tsubasa-tun.service >/dev/null
     systemctl restart tsubasa-tun.service
 
-    # 端口跳跃服务 (优先 table inet 支持 IPv4+IPv6 双栈，旧内核自动回落 ip+ip6/ip)
+    configure_porthop_service
+}
+
+# 端口跳跃服务 (优先 table inet 支持 IPv4+IPv6 双栈，旧内核自动回落 ip+ip6/ip)
+configure_porthop_service() {
     if [[ "${ENABLE_HOP}" == "1" ]]; then
+        [[ -n "${WAN_IF}" ]] || die "启用端口跳跃时需要已知出口网卡名 (请通过 --wan-if 指定)"
         local nft_bin
         nft_bin="$(command -v nft)"
         validate_abs_path "${nft_bin}" || die "异常 nft 路径: ${nft_bin}"
@@ -3545,6 +3584,10 @@ print_share_link() {
 
     detect_wan_if 2>/dev/null || true
     pub_ip="$(detect_public_ip)"
+    local link_host="${pub_ip}"
+    if [[ "${link_host}" == *:* && "${link_host}" != \[*\] ]]; then
+        link_host="[${link_host}]"
+    fi
 
     if [[ "${look}" == "quic" ]]; then
         look_host="${look_site%:*}"
@@ -3560,12 +3603,12 @@ print_share_link() {
         query="${query}&faketcp=${faketcp_port}"
         local ft_first="${faketcp_port%-*}"
         if [[ "${look}" == "quic" ]]; then
-            faketcp_link="tsubasa://${psk}@${pub_ip}:${ft_first}?transport=faketcp&look=quic&sni=${look_host}#${name}-FakeTCP"
+            faketcp_link="tsubasa://${psk}@${link_host}:${ft_first}?transport=faketcp&look=quic&sni=${look_host}#${name}-FakeTCP"
         else
-            faketcp_link="tsubasa://${psk}@${pub_ip}:${ft_first}?transport=faketcp&obfs=tls#${name}-FakeTCP"
+            faketcp_link="tsubasa://${psk}@${link_host}:${ft_first}?transport=faketcp&obfs=tls#${name}-FakeTCP"
         fi
     fi
-    link="tsubasa://${psk}@${pub_ip}:${port}?${query}#${name}"
+    link="tsubasa://${psk}@${link_host}:${port}?${query}#${name}"
 
     printf '\n'
     printf "${C_GREEN}======================================================================${C_RESET}\n"
@@ -3704,6 +3747,9 @@ do_upgrade() {
             LOOK_SITE="www.cloudflare.com:443"
         fi
         validate_look_site "${LOOK_SITE}" || die "无效伪装站点 (--look-site): ${LOOK_SITE}"
+        if [[ -n "${DOMAIN}" || -n "${CERT_PATH}" || -n "${KEY_PATH}" ]]; then
+            die "--look quic 模式下不可同时指定 --domain/--cert/--key（TCP 回落直接模拟 --look-site 的 TLS 1.3 证书与握手）"
+        fi
         if ! printf '%s' "${bin_help}" | grep -q -- '-look-site'; then
             die "当前 tsubasa-tun 二进制不支持 -look / -look-site"
         fi
@@ -3732,12 +3778,32 @@ do_upgrade() {
             HOP_RANGE="${existing_hop}"
             ENABLE_HOP="1"
         elif [[ -f "${HOP_SERVICE}" ]]; then
+            if [[ -f "${HOP_NFT_FILE}" ]]; then
+                local parsed_hop
+                parsed_hop="$(sed -nE 's/.*udp dport ([0-9]+-[0-9]+).*/\1/p' "${HOP_NFT_FILE}" | head -n 1)"
+                if [[ -n "${parsed_hop}" ]]; then
+                    HOP_RANGE="${parsed_hop}"
+                fi
+            fi
             ENABLE_HOP="1"
         else
             ENABLE_HOP="0"
         fi
     else
         need_fw="1"
+    fi
+    if [[ -z "${WAN_IF}" ]]; then
+        WAN_IF="$(read_env_var YAMABIKO_WAN_IF)"
+    fi
+    if [[ -z "${WAN_IF}" && -f "${HOP_NFT_FILE}" ]]; then
+        local parsed_wan
+        parsed_wan="$(sed -nE 's/.*iifname "([^"]+)".*/\1/p' "${HOP_NFT_FILE}" | head -n 1)"
+        if [[ -n "${parsed_wan}" ]] && validate_wan_if "${parsed_wan}"; then
+            WAN_IF="${parsed_wan}"
+        fi
+    fi
+    if [[ "${ENABLE_HOP}" == "1" ]] && [[ "${PORT_EXPLICIT}" == "1" || "${HOP_EXPLICIT}" == "1" || ! -f "${HOP_NFT_FILE}" ]]; then
+        [[ -n "${WAN_IF}" ]] || die "启用端口跳跃时需要已知出口网卡名 (请通过 --wan-if 指定)"
     fi
 
     # 若当前处于非 --look quic 模式且需要 TLS 证书（首次开启 TCP/TLS、从 --look quic 切回 auto，或显式传入 --domain/--cert）
@@ -3880,6 +3946,7 @@ if look == "quic":
 else:
     remove_flag("-look")
     remove_flag("-obfs")
+    remove_flag("-obfs-prefix")
     if look_site:
         set_val_flag("-look-site", look_site)
     else:
@@ -3994,6 +4061,9 @@ PY
     fi
 
     systemctl restart tsubasa-tun.service
+    if [[ "${PORT_EXPLICIT}" == "1" || "${HOP_EXPLICIT}" == "1" || ( "${ENABLE_HOP}" == "1" && ! -f "${HOP_NFT_FILE}" ) ]]; then
+        configure_porthop_service
+    fi
     verify_deployment
     print_share_link
 }

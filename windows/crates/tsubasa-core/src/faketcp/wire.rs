@@ -638,6 +638,12 @@ impl FakeTcpEndpoint {
         let Ok(s) = parse_packet(raw) else {
             return (Vec::new(), Vec::new());
         };
+        if s.effective_src() != self.remote_ip
+            || s.src_port != self.remote_port
+            || s.dst_port != self.local_port
+        {
+            return (Vec::new(), Vec::new());
+        }
         let mut st = self.inner.lock();
 
         if (s.flags & FLAG_RST) != 0 {

@@ -82,11 +82,11 @@ jobs:
         with:
           gradle-home-cache-cleanup: true
 
-      - name: Run Kotlin unit tests & compile Debug app
+      - name: Run Kotlin unit tests & Debug app unit tests
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew :tsubasa-core:test :app:compileDebugKotlin --no-daemon --console=plain
+          ./gradlew :tsubasa-core:test :app:testDebugUnitTest --no-daemon --console=plain
 
   windows-rust-test:
     name: Windows Rust Tests & Workspace Check

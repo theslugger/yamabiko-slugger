@@ -67,6 +67,7 @@ final class DaemonController: @unchecked Sendable {
         var pathMonitor: NWPathMonitor?
         var lastPhysicalSignature: String = ""
         var activeServerHost: String = ""
+        var activeAlsoHosts: [String] = []
         var activeDNS: [String] = ["1.1.1.1", "8.8.8.8"]
         var activeStrictPrivacyDNS: Bool = false
         var activeAllowHTTP3: Bool = false
@@ -164,8 +165,17 @@ final class DaemonController: @unchecked Sendable {
                     )
                 )
 
+                let alsoHosts = req.tunnel.also.compactMap {
+                    ServerEndpoint.parseWithDefaultPort($0, defaultPort: ep.port)?.host
+                }
                 if wantGlobal {
-                    try utun.setGlobalTUN(enabled: true, serverHost: ep.host, dnsServers: req.tunnel.dns, ruleMode: ruleMode)
+                    try utun.setGlobalTUN(
+                        enabled: true,
+                        serverHost: ep.host,
+                        alsoHosts: alsoHosts,
+                        dnsServers: req.tunnel.dns,
+                        ruleMode: ruleMode
+                    )
                     FakeTCPTransport.schedulePostTUNPFRearmBurst()
                 }
 
@@ -175,6 +185,7 @@ final class DaemonController: @unchecked Sendable {
                     st.routingPolicy = ruleMode ? "rule" : "global"
                     st.utun = utun
                     st.activeServerHost = ep.host
+                    st.activeAlsoHosts = alsoHosts
                     st.activeDNS = req.tunnel.dns
                     st.activeStrictPrivacyDNS = strictPrivacyDNS
                     st.socksPort = socks
@@ -239,17 +250,17 @@ final class DaemonController: @unchecked Sendable {
                 .map { "\($0.name):\($0.type)" }
                 .joined(separator: ",")
             let sig = "\(path.status)|\(physIfaces)"
-            let changed: (Bool, UTUNDevice?, String, [String]) = self.stateLock.withLock { st in
-                guard st.running else { return (false, nil, "", []) }
+            let changed: (Bool, UTUNDevice?, String, [String], [String]) = self.stateLock.withLock { st in
+                guard st.running else { return (false, nil, "", [], []) }
                 let prevSig = st.lastPhysicalSignature
                 st.lastPhysicalSignature = sig
                 let didChange = !prevSig.isEmpty && prevSig != sig && path.status == .satisfied
-                return (didChange, st.utun, st.activeServerHost, st.activeDNS)
+                return (didChange, st.utun, st.activeServerHost, st.activeAlsoHosts, st.activeDNS)
             }
             guard changed.0 else { return }
             // Refresh TUN physical gateway bypass routes if router changed (e.g. Wi-Fi <-> iPhone Hotspot)
             self.opQueue.async {
-                changed.1?.refreshPhysicalGatewayIfNeeded(serverHost: changed.2, dnsServers: changed.3)
+                changed.1?.refreshPhysicalGatewayIfNeeded(serverHost: changed.2, alsoHosts: changed.3, dnsServers: changed.4)
                 FakeTCPTransport.schedulePostTUNPFRearmBurst()
                 self.engine.handleNetworkPathChange()
             }
@@ -265,8 +276,8 @@ final class DaemonController: @unchecked Sendable {
         }
         try opQueue.sync {
             let wantGlobal = lower == "tun"
-            let (utun, host, dns, policy, strictPrivacyDNS, allowHTTP3) = stateLock.withLock {
-                ($0.utun, $0.activeServerHost, $0.activeDNS, $0.routingPolicy, $0.activeStrictPrivacyDNS, $0.activeAllowHTTP3)
+            let (utun, host, alsoHosts, dns, policy, strictPrivacyDNS, allowHTTP3) = stateLock.withLock {
+                ($0.utun, $0.activeServerHost, $0.activeAlsoHosts, $0.activeDNS, $0.routingPolicy, $0.activeStrictPrivacyDNS, $0.activeAllowHTTP3)
             }
             let ruleMode = policy.lowercased() != "global"
             guard let utun else {
@@ -282,7 +293,7 @@ final class DaemonController: @unchecked Sendable {
                 return old
             }
             prevInt?.stop()
-            try utun.setGlobalTUN(enabled: wantGlobal, serverHost: host, dnsServers: dns, ruleMode: ruleMode)
+            try utun.setGlobalTUN(enabled: wantGlobal, serverHost: host, alsoHosts: alsoHosts, dnsServers: dns, ruleMode: ruleMode)
             FakeTCPTransport.schedulePostTUNPFRearmBurst()
             stateLock.withLock { $0.mode = wantGlobal ? "tun" : "proxy" }
         }
@@ -299,8 +310,8 @@ final class DaemonController: @unchecked Sendable {
             proxy.setRuleMode(ruleMode)
             engine.setRoutingPolicy(normalized)
 
-            let (utun, mode, host, dns, strictPrivacyDNS, allowHTTP3) = stateLock.withLock {
-                ($0.utun, $0.mode, $0.activeServerHost, $0.activeDNS, $0.activeStrictPrivacyDNS, $0.activeAllowHTTP3)
+            let (utun, mode, host, alsoHosts, dns, strictPrivacyDNS, allowHTTP3) = stateLock.withLock {
+                ($0.utun, $0.mode, $0.activeServerHost, $0.activeAlsoHosts, $0.activeDNS, $0.activeStrictPrivacyDNS, $0.activeAllowHTTP3)
             }
             guard let utun else {
                 stateLock.withLock { $0.routingPolicy = normalized }
@@ -316,7 +327,7 @@ final class DaemonController: @unchecked Sendable {
                     return old
                 }
                 prevInt?.stop()
-                try utun.setGlobalTUN(enabled: true, serverHost: host, dnsServers: dns, ruleMode: ruleMode)
+                try utun.setGlobalTUN(enabled: true, serverHost: host, alsoHosts: alsoHosts, dnsServers: dns, ruleMode: ruleMode)
                 FakeTCPTransport.schedulePostTUNPFRearmBurst()
             }
             stateLock.withLock { $0.routingPolicy = normalized }

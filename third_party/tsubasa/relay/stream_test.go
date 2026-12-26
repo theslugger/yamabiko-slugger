@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
 )
@@ -346,5 +347,142 @@ func TestRunTripleTunServerSharesHubAndUsers(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("RunTripleTunServer did not exit on cancel")
+	}
+}
+
+// Regression test: serveHub used to set a one-shot write deadline (`now + idle`) on
+// TUN replies without refreshing/clearing it for streamPulse keepalives. Once the
+// session stayed quiet longer than `idle` after a reply, the next pulse keepalive
+// failed with `i/o timeout`, killing the pulse writer and tearing down the session.
+func TestStreamHubSurvivesIdleLongerThanIdleTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	dev := &fakeDevice{reads: make(chan []byte, 8), wrote: make(chan []byte, 8), done: make(chan struct{})}
+	hub := newTunHub(dev)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	cfg := probeCfg()
+	cfg.Idle = 150 * time.Millisecond
+	srv := newStreamServerHub(ln, hub, cfg)
+	srv.beat = 500 * time.Millisecond
+
+	srvDone, hubDone := make(chan struct{}), make(chan struct{})
+	go func() { _ = srv.Run(ctx); close(srvDone) }()
+	go func() { _ = hub.run(ctx); close(hubDone) }()
+	defer func() {
+		cancel()
+		_ = ln.Close()
+		close(dev.done)
+		<-srvDone
+		<-hubDone
+	}()
+
+	cli := NewStreamClient(nil, StreamDialer(ln.Addr().String(), nil), cfg)
+	sess, err := cli.connect(ctx)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer sess.conn.Close()
+
+	// 1. Register client IP and trigger a TUN -> stream reply (which arms write timeout).
+	wires, err := sess.link.Encode(ipPacket("10.9.0.22", "1.1.1.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range wires {
+		if err := sess.sc.WriteMsg(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-dev.wrote:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial packet did not reach TUN")
+	}
+
+	reply1 := ipPacket("1.1.1.1", "10.9.0.22")
+	dev.reads <- reply1
+	buf := make([]byte, maxDatagram)
+	if err := sess.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	gotReply := false
+	for !gotReply {
+		n, err := sess.sc.ReadMsg(buf)
+		if err != nil {
+			t.Fatalf("read reply1: %v", err)
+		}
+		evs, err := sess.link.Decode(buf[:n])
+		if err != nil {
+			t.Fatalf("decode reply1: %v", err)
+		}
+		for _, ev := range evs {
+			if ev.Type == link.EventData && bytes.Equal(ev.Data, reply1) {
+				gotReply = true
+			}
+		}
+	}
+
+	// 2. Stay quiet past cfg.Idle (150ms) but well below srv.beat (500ms) so the
+	// silence detector has not timed out — previously serveHub's stale write deadline
+	// expired here and killed streamPulse's writer goroutine on the next keepalive!
+	t0 := time.Now()
+	time.Sleep(250 * time.Millisecond)
+
+	// Drain any packets emitted BEFORE the idle deadline expired (e.g. initial ACKs).
+	_ = sess.conn.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+	for {
+		n, err := sess.sc.ReadMsg(buf)
+		if err != nil {
+			break
+		}
+		_, _ = sess.link.Decode(buf[:n])
+	}
+
+	// Ask the server a keepalive question; the server's streamPulse MUST answer it cleanly.
+	if err := sess.sc.WriteMsg(sess.link.Keepalive()); err != nil {
+		t.Fatalf("write post-idle keepalive: %v", err)
+	}
+	if err := sess.conn.SetReadDeadline(time.Now().Add(1 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	answered := false
+	for !answered {
+		n, err := sess.sc.ReadMsg(buf)
+		if err != nil {
+			t.Fatalf("session died / pulse did not answer after idle > cfg.Idle (at +%v): %v", time.Since(t0), err)
+		}
+		evs, err := sess.link.Decode(buf[:n])
+		if err != nil {
+			continue
+		}
+		for _, ev := range evs {
+			if ev.Type == link.EventKeepalive || ev.Type == link.EventAnswer {
+				answered = true
+			}
+		}
+	}
+
+	// 3. Verify bidirectional data still works on the exact same TCP connection.
+	reply2 := ipPacket("8.8.8.8", "10.9.0.22")
+	dev.reads <- reply2
+	gotReply2 := false
+	for !gotReply2 {
+		n, err := sess.sc.ReadMsg(buf)
+		if err != nil {
+			t.Fatalf("read reply2 after idle: %v", err)
+		}
+		evs, err := sess.link.Decode(buf[:n])
+		if err != nil {
+			continue
+		}
+		for _, ev := range evs {
+			if ev.Type == link.EventData && bytes.Equal(ev.Data, reply2) {
+				gotReply2 = true
+			}
+		}
 	}
 }

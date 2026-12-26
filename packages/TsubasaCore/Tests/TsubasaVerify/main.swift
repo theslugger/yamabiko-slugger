@@ -12,7 +12,7 @@ private func elapsedUs(since t0: ContinuousClock.Instant) -> Double {
     return (Double(s) + Double(a) * 1e-18) * 1_000_000.0
 }
 
-// Standalone zero-dependency Swift 3.3.0-swift (v312.25) + Live Go v312.25-yamabiko verification suite.
+// Standalone zero-dependency Swift 3.3.1-swift (v312.25) + Live Go v312.25-yamabiko verification suite.
 
 private var failures = 0
 
@@ -54,8 +54,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.3.0-swift",
-        "TsubasaEngine.engineVersion == 3.3.0-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.3.1-swift",
+        "TsubasaEngine.engineVersion == 3.3.1-swift (\(TsubasaEngine.engineVersion))"
     )
     check(
         TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
@@ -779,6 +779,130 @@ private func runGoldenVectorsAndNEON() throws {
                 && awAct == .startProbe,
             "v312 P1: 8B ShortHeader + 24b wrap + ShortObfuscator(0B/5B) + Mimic early(0xD0) + short frames + FakeTCP PSH-elision/cut + CCLengths(\(ccVanished)B) + AutoWire v312"
         )
+
+        // 1E. Regression checks: Cap310 two-bit mask, bare IPv6 ServerEndpoint parsing, nested short FEC lock safety, reads310 fAgain(0) wire-decoded
+        let nestedShortFEC = FrameCodec.buildFecDataShort(gen: 1, idx: 0, inner: Data("nested".utf8))
+        let outerFEC = FrameCodec.buildFecDataShort(gen: 99, idx: 0, inner: nestedShortFEC)
+        let outerWire = cli312.seal(path: 0, plaintext: outerFEC)
+        let nestedEvs = try l312Srv.decode(outerWire)
+
+        // Decode the Wire v2 report half (`0x00` prefix -> `0x08` fTally -> trailing `0x12` fAgain / `0x13` fWays)
+        // directly from emitted bytes so we assert the exact opcode 0x12 + value 0 (not 0x08 fTally!).
+        @Sendable func inspectReportFrames(_ pkt: Data) -> (againVal: UInt64?, sawWays: Bool) {
+            let bytes = [UInt8](pkt)
+            var idx = 0
+            func readUV() -> UInt64? {
+                var x: UInt64 = 0
+                var s: UInt64 = 0
+                while idx < bytes.count {
+                    let b = bytes[idx]
+                    idx += 1
+                    if b < 0x80 {
+                        return x | (UInt64(b) << s)
+                    }
+                    x |= UInt64(b & 0x7F) << s
+                    s += 7
+                    if s >= 64 { return nil }
+                }
+                return nil
+            }
+            guard bytes.count >= 2, bytes[0] == 0x00 else { return (nil, false) }
+            idx = 1 // reportPart prefix: [0x00 | len uv | report[len]]
+            guard let repLen = readUV() else { return (nil, false) }
+            let end = min(bytes.count, idx + Int(repLen))
+            var againVal: UInt64? = nil
+            var sawWays = false
+            while idx < end {
+                let ft = bytes[idx]
+                idx += 1
+                switch ft {
+                case 0x0D: // fTally (StreamFrameType.tally = 0x0D)
+                    guard readUV() != nil, readUV() != nil, readUV() != nil, let n = readUV() else {
+                        return (againVal, sawWays)
+                    }
+                    let count = Int(n >> 1)
+                    for _ in 0..<count {
+                        guard readUV() != nil, let pkts = readUV() else { return (againVal, sawWays) }
+                        if pkts != 0 {
+                            guard readUV() != nil else { return (againVal, sawWays) }
+                        }
+                    }
+                case 0x12: // fAgain
+                    againVal = readUV()
+                case 0x13: // fWays
+                    sawWays = true
+                    guard let cnt = readUV() else { return (againVal, sawWays) }
+                    for _ in 0..<Int(cnt) {
+                        guard readUV() != nil, readUV() != nil else { return (againVal, sawWays) }
+                    }
+                default:
+                    return (againVal, sawWays)
+                }
+            }
+            return (againVal, sawWays)
+        }
+
+        // Verify actual fAgain (0x12) with value 0 is emitted on reads310-only peers
+        // (without fWays 0x13), and NOT emitted when reads310 is false.
+        let again310Stats = OSAllocatedUnfairLock(initialState: (sawAgainZero: false, sawWays: false))
+        let againProbe = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt, _ in
+                let r = inspectReportFrames(pkt)
+                again310Stats.withLock { st in
+                    if r.againVal == 0 { st.sawAgainZero = true }
+                    if r.sawWays { st.sawWays = true }
+                }
+                return true
+            },
+            reads310: { true },
+            reads312: { false },
+            maxPacket: { 1280 }
+        ))
+        var fakeDataPkt = [UInt8]()
+        appendUvarint(&fakeDataPkt, 1) // PN = 1
+        appendUvarint(&fakeDataPkt, 0) // below = 0
+        fakeDataPkt.append(0x06)       // fPing (forces report / ack)
+        againProbe.receive(Data(fakeDataPkt))
+        Thread.sleep(forTimeInterval: 0.06)
+        againProbe.close()
+        let stats310 = again310Stats.withLock { $0 }
+
+        let legacyAgainFlag = OSAllocatedUnfairLock(initialState: false)
+        let legacyProbe = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt, _ in
+                if inspectReportFrames(pkt).againVal != nil {
+                    legacyAgainFlag.withLock { $0 = true }
+                }
+                return true
+            },
+            reads310: { false },
+            reads312: { false },
+            maxPacket: { 1280 }
+        ))
+        legacyProbe.receive(Data(fakeDataPkt))
+        Thread.sleep(forTimeInterval: 0.06)
+        legacyProbe.close()
+        let sawAgainOnLegacy = legacyAgainFlag.withLock { $0 }
+
+        let epV6Port = ServerEndpoint.parse("[2001:db8::2]:15301")
+        let epV6Def = ServerEndpoint.parseWithDefaultPort("2001:db8::2", defaultPort: 15300)
+        let epV6Brk = ServerEndpoint.parseWithDefaultPort("[2001:db8::2]", defaultPort: 15300)
+        let epV4Def = ServerEndpoint.parseWithDefaultPort("198.51.100.2", defaultPort: 15300)
+        check(
+            TsubasaCrypto.cap310 == ((1 << 7) | (1 << 8))
+                && ServerEndpoint.parse("2001:db8::2") == nil
+                && epV6Port?.host == "2001:db8::2" && epV6Port?.port == 15301
+                && epV6Def?.host == "2001:db8::2" && epV6Def?.port == 15300
+                && epV6Brk?.host == "2001:db8::2" && epV6Brk?.port == 15300
+                && epV4Def?.host == "198.51.100.2" && epV4Def?.port == 15300
+                && ServerEndpoint.parseWithDefaultPort("198.51.100.2:99999", defaultPort: 15300) == nil
+                && nestedEvs.isEmpty
+                && stats310.sawAgainZero && !stats310.sawWays
+                && !sawAgainOnLegacy,
+            "Audit regressions: Cap310=(1<<7)|(1<<8), IPv6 ServerEndpoint+parseWithDefaultPort, nested FEC non-reentrant decodeLock, decoded fAgain(0x12)=0 on reads310-only"
+        )
     }
 }
 
@@ -1170,7 +1294,7 @@ private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payloa
 
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.3.0-swift (Cap312 + CapBack + CapPQ + Chrome 158) <-> Real Go v312.25-yamabiko ===")
+    print("\n=== 3. Live End-to-End Swift 3.3.1-swift (Cap312 + CapBack + CapPQ + Chrome 158) <-> Real Go v312.25-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()

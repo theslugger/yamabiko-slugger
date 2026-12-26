@@ -312,6 +312,7 @@ private struct NodeEditorSheet: View {
                 let lk = draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if lk == "quic" { return "look:quic" }
                 if lk == "tls" { return "look:tls" }
+                if !draft.obfsEnabled { return "off" }
                 return draft.obfsPrefix.isEmpty ? "quic" : draft.obfsPrefix.lowercased()
             },
             set: { val in
@@ -327,6 +328,10 @@ private struct NodeEditorSheet: View {
                     if draft.lookName.isEmpty && !draft.tcpSNI.isEmpty {
                         draft.lookName = draft.tcpSNI
                     }
+                } else if val == "off" {
+                    draft.look = ""
+                    draft.obfsEnabled = false
+                    draft.obfsPrefix = ""
                 } else {
                     draft.look = ""
                     draft.obfsEnabled = true
@@ -404,6 +409,7 @@ private struct NodeEditorSheet: View {
                             Text("DTLS 1.2").tag("dtls")
                             Text("随机流").tag("none")
                             Text("TLS").tag("tls")
+                            Text("无混淆（直连）").tag("off")
                         }
 
                         Text("v312.25+ 服务端会自动识别客户端伪装，无需单独配置服务端参数。")
